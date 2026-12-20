@@ -19,7 +19,7 @@ import numpy as np
 
 from .colors import ColorModel, calibrate, sample_face
 from .grid import FaceGrid, fit_faces
-from .stickers import detect_stickers
+from .stickers import detect_junctions, detect_stickers
 
 
 @dataclass
@@ -81,7 +81,8 @@ def iter_frames(path: str | Path, step: int = 1, max_width: int | None = None):
 
 
 def read_frame(image: np.ndarray, max_faces: int = 2) -> list[FaceReading]:
-    faces = fit_faces(detect_stickers(image), max_faces=max_faces)
+    faces = fit_faces(detect_stickers(image), max_faces=max_faces,
+                      junctions=detect_junctions(image))
     return [FaceReading(f, sample_face(image, f)) for f in faces]
 
 
