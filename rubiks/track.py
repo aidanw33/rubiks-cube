@@ -385,10 +385,19 @@ class _StepClass:
 
 _LGAMMA = np.array([__import__("math").lgamma(k + 1) for k in range(200)])
 
-# Cost of ignoring one segment's readings entirely (a misplaced grid, a face
-# read across the edge between two faces). Cheaper than inventing two turns
-# to go there and back.
-SKIP_NATS = 9.0
+# A face reading may be garbage (a misplaced grid, a face read across the
+# edge between two faces). Its cost is that of the reading under a "garbage"
+# model: GARBAGE_NATS for the reading being garbage at all, plus each sticker
+# being any of six colors, measured against a correct sticker (log(0.96 * 6)).
+# A garbage face costs more than a few invented turns only when it has many
+# stickers, so short readings are cheap to ignore and full faces are not.
+GARBAGE_NATS = float(np.log(10))
+GARBAGE_PER_STICKER = float(np.log(0.96 * 6))
+
+
+def _garbage_cost(want: np.ndarray) -> float:
+    return GARBAGE_NATS + GARBAGE_PER_STICKER * len(want)
+ROTATION_NATS = 4.0  # reading turned against what its neighbours say
 
 
 def _poisson_cost(k: np.ndarray, lam: float) -> np.ndarray:
@@ -403,8 +412,45 @@ def _perm_of(moves) -> np.ndarray:
     return perm
 
 
+def _free_turns(max_turns: int):
+    """All non-redundant sequences of up to max_turns face turns, by length:
+    [(sequences (N, d) indices into FACE_TURNS, back perms (N, 54))]."""
+    from .cube import invert_move
+
+    n = len(FACE_TURNS)
+    ok = np.array([[not _redundant(a, b) for b in FACE_TURNS] for a in FACE_TURNS])
+    inv_perm = np.array([move_permutation(invert_move(m)) for m in FACE_TURNS], np.int16)
+    seqs = np.zeros((1, 0), np.int8)
+    backs = np.arange(54, dtype=np.int16)[None]
+    out = [(seqs, backs)]
+    for _ in range(max_turns):
+        if seqs.shape[1]:
+            rows, nxt = np.nonzero(ok[seqs[:, -1]])
+        else:
+            rows, nxt = np.repeat(0, n), np.arange(n)
+        # back(seq + m) = P(m^-1)[back(seq)]: undoing m comes first.
+        backs = inv_perm[nxt][np.arange(len(nxt))[:, None], backs[rows]]
+        seqs = np.concatenate([seqs[rows], nxt[:, None].astype(np.int8)], axis=1)
+        out.append((seqs, backs))
+    return out
+
+
+class _LazyLabels:
+    """Labels of a free-turn class, built only for the candidates kept."""
+
+    def __init__(self, seqs: np.ndarray):
+        self.seqs = seqs
+
+    def __len__(self) -> int:
+        return len(self.seqs)
+
+    def __getitem__(self, i):
+        mv = tuple(FACE_TURNS[j] for j in self.seqs[i])
+        return " ".join(mv), mv
+
+
 @lru_cache(maxsize=None)
-def step_classes(use_macros: bool = True, max_turns: int = 4) -> list[_StepClass]:
+def step_classes(use_macros: bool = True, max_turns: int = 5) -> list[_StepClass]:
     """Candidate explanations of one gap, grouped by how they are described."""
     from .algs import macro_library
 
@@ -417,8 +463,8 @@ def step_classes(use_macros: bool = True, max_turns: int = 4) -> list[_StepClass
         nturns = np.array([len(m) for _, m in items])
         classes.append(_StepClass(items, back, nturns, prior))
 
-    for d in range(max_turns + 1):
-        add(d * TURN_CHOICE_COST, [(" ".join(s), tuple(s)) for s in _sequences(d)])
+    for d, (seqs, backs) in enumerate(_free_turns(max_turns)):
+        classes.append(_StepClass(_LazyLabels(seqs), backs, np.full(len(seqs), d), d * TURN_CHOICE_COST))
     if use_macros:
         macros = [(m.name, m.moves) for m in macro_library()]
         pick = float(np.log(len(macros)))
@@ -429,6 +475,14 @@ def step_classes(use_macros: bool = True, max_turns: int = 4) -> list[_StepClass
         add(pick + TURN_CHOICE_COST + np.log(2), mixed)
         add(2 * pick, [(f"{n1} + {n2}", m1 + m2) for n1, m1 in macros for n2, m2 in macros])
     return classes
+
+
+def _face_columns(cls: _StepClass, face: str) -> np.ndarray:
+    """cls.back restricted to one face's nine slots (cached on the class)."""
+    cache = cls.__dict__.setdefault("_cols", {})
+    if face not in cache:
+        cache[face] = np.ascontiguousarray(cls.back[:, _face_slots(face).ravel()])
+    return cache[face]
 
 
 @dataclass
@@ -472,7 +526,10 @@ def allowed_rotations(seg, color: str, face_of) -> list[int]:
 
 
 def _segment_obs(seg, face_of, min_known: int = 5):
-    """[(slots per allowed rotation (R, k), wanted colors (k,))] for each face."""
+    """[(face, columns per rotation (4, k) into the face's nine slots, wanted
+    colors (k,), extra nats per rotation (4,))] for each readable face.
+    Rotations the neighbouring faces rule out stay possible at ROTATION_NATS,
+    since a neighbour reading can itself be wrong."""
     obs = []
     for color, fo in seg.faces.items():
         if color not in face_of:
@@ -480,19 +537,37 @@ def _segment_obs(seg, face_of, min_known: int = 5):
         cells = [i for i in range(9) if fo.known[i] and fo.colors[i] != "?" and i != 4]
         if len(cells) < min_known:
             continue
+        face = face_of[color]
         want = np.array([COLOR_TO_INT[fo.colors[i]] for i in cells], np.int8)
         rots = allowed_rotations(seg, color, face_of)
-        slots = np.stack([rotated_slots(face_of[color], r)[cells] for r in rots])
-        obs.append((slots, want))
+        base = FACES.index(face) * 9
+        cols = np.stack([rotated_slots(face, r)[cells] - base for r in range(4)])
+        pen = np.array([0.0 if r in rots else ROTATION_NATS for r in range(4)])
+        obs.append((face, cols, want, pen))
     return obs
 
 
-def _mismatches(states: np.ndarray, obs) -> np.ndarray:
-    total = np.zeros(len(states), np.int32)
-    for slots, want in obs:
-        per_rot = np.stack([(states[:, s] != want).sum(axis=1) for s in slots])
-        total += per_rot.min(axis=0)
-    return total
+def _mismatches(face_states: dict, obs, allowed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(faces matched, total nats, misread stickers on matched faces) per candidate. Each face is matched at its
+    best rotation when it has at most ``allowed`` misread stickers and that is
+    cheaper than calling the face garbage; otherwise it counts as garbage.
+    face_states[face] holds the candidates' nine colors of that face."""
+    matched = nats = misread = None
+    for face, cols, want, pen in obs:
+        fs = face_states[face]
+        per_rot = np.stack([(fs[:, c] != want).sum(axis=1) for c in cols])
+        cost = per_rot * MISREAD_NATS + pen[:, None]
+        best = cost.argmin(axis=0)
+        ar = np.arange(len(fs))
+        c, n = per_rot[best, ar], cost[best, ar]
+        g = _garbage_cost(want)
+        ok = (c <= allowed) & (n < g)
+        n = np.where(ok, n, g)
+        c = np.where(ok, c, 0)
+        matched = ok.astype(np.int32) if matched is None else matched + ok
+        nats = n if nats is None else nats + n
+        misread = c if misread is None else misread + c
+    return matched, nats, misread
 
 
 def search_segments_from_end(segments, end_state: str, **kw) -> list[SegHypothesis]:
@@ -520,6 +595,7 @@ def beam_search(
     max_misreads_per_face: int = 2,
     use_macros: bool = True,
     slack: float = 3.0,
+    keep_skips: int = 5,
     first: int | None = None,
     last: int | None = None,
     progress: bool = False,
@@ -531,7 +607,7 @@ def beam_search(
     first segment onwards, applying moves to known_state (the scramble).
     Each hypothesis is a fully known cube at the current segment; for each
     segment it tries the candidate step classes cheapest first, keeps the
-    best ``beam`` hypotheses, and may skip a segment at SKIP_NATS.
+    best ``beam`` hypotheses, and may call any face reading garbage (see GARBAGE_NATS).
 
     Returns the beam after every processed segment, in processing order, so
     forward and backward runs can be matched segment by segment. Each
@@ -552,53 +628,78 @@ def beam_search(
         if not obs:
             history.append(hyps)
             continue
-        allowed = max_misreads_per_face * len(obs)
-        new: dict[bytes, SegHypothesis] = {}
+        garbage = sum(_garbage_cost(want) for _, _, want, _ in obs)
+        # Candidates are kept as arrays and only the ones that make the beam
+        # become hypotheses: (cost, parent, class, index into class).
+        chunks: list[tuple[np.ndarray, int, int, np.ndarray, np.ndarray]] = []
         best = None
-        for h in hyps:
+        for hi, h in enumerate(hyps):
             gap = (seg.t0 - h.t_ref) if forward else (h.t_ref - seg.t1)
-            lbs = sorted(((c.min_cost(gap), c) for c in classes), key=lambda x: x[0])
-            for lb, cls in lbs:
+            lbs = sorted(((c.min_cost(gap), ci) for ci, c in enumerate(classes)), key=lambda x: x[0])
+            for lb, ci in lbs:
                 if best is not None and h.cost + lb > best + slack:
                     break
-                states = h.state[cls.back]
-                bad = _mismatches(states, obs)
-                hits = np.flatnonzero(bad <= allowed)
+                cls = classes[ci]
+                face_states = {f: h.state[_face_columns(cls, f)] for f, *_ in obs}
+                good, bad_nats, nbad = _mismatches(face_states, obs, max_misreads_per_face)
+                hits = np.flatnonzero(good > 0)
                 if not len(hits):
                     continue
-                step_cost = cls.prior + _poisson_cost(cls.nturns[hits], TURN_RATE * max(gap, 1 / 30))
-                for idx, sc in zip(hits, step_cost):
-                    label, fwd = cls.labels[idx]
-                    cost = h.cost + float(sc) + MISREAD_NATS * int(bad[idx])
-                    key = states[idx].tobytes()
-                    if key in new and new[key].cost <= cost:
-                        continue
-                    if forward:
-                        # back[idx] applies the inverse of fwd, which is what
-                        # happened going forward in time.
-                        moves = tuple(_invert_seq(fwd))
-                        lab = names.get(moves, " ".join(moves)) if fwd else ""
-                        steps = h.steps + ([(si, lab, moves)] if moves else [])
-                    else:
-                        steps = ([(si, label, fwd)] if fwd else []) + h.steps
-                    t_ref = seg.t1 if forward else seg.t0
-                    new[key] = SegHypothesis(states[idx].copy(), steps, cost,
-                                             h.misreads + int(bad[idx]), list(h.skipped), t_ref)
-                    if best is None or cost < best:
-                        best = cost
+                cost = (h.cost + cls.prior + bad_nats[hits]
+                        + _poisson_cost(cls.nturns[hits], TURN_RATE * max(gap, 1 / 30)))
+                chunks.append((cost, hi, ci, hits, nbad[hits]))
+                m = float(cost.min())
+                if best is None or m < best:
+                    best = m
+        t_new = seg.t1 if forward else seg.t0
+        cands: list[tuple[float, int, int, int, int]] = []
+        for cost, hi, ci, hits, nbad in chunks:
+            keep = np.argsort(cost)[: 4 * beam]
+            cands += [(float(cost[k]), hi, ci, int(hits[k]), int(nbad[k])) for k in keep]
+        cands.sort(key=lambda c: c[0])
+        new: dict[bytes, SegHypothesis] = {}
+        for cost, hi, ci, idx, nbad in cands:
+            if len(new) >= beam:
+                break
+            h, cls = hyps[hi], classes[ci]
+            st = h.state[cls.back[idx]]
+            key = st.tobytes()
+            if key in new:
+                continue
+            label, fwd = cls.labels[idx]
+            if forward:
+                # back[idx] applies the inverse of fwd, which is what
+                # happened going forward in time.
+                moves = tuple(_invert_seq(fwd))
+                lab = names.get(moves, " ".join(moves)) if fwd else ""
+                steps = h.steps + ([(si, lab, moves)] if moves else [])
+            else:
+                steps = ([(si, label, fwd)] if fwd else []) + h.steps
+            new[key] = SegHypothesis(st, steps, cost, h.misreads + nbad, list(h.skipped), t_new)
         # Any segment may be ignored, at a price, so one bad reading can't
-        # force invented turns.
+        # force invented turns. A misread can usually be "explained" by many
+        # different wrong turns, which would crowd the skipping hypotheses
+        # out of the beam, so the best few skips always stay.
+        skips = []
         for h in hyps:
             key = h.state.tobytes()
-            cost = h.cost + SKIP_NATS
+            cost = h.cost + garbage
             if key not in new or new[key].cost > cost:
-                new[key] = SegHypothesis(h.state, h.steps, cost, h.misreads,
-                                         h.skipped + [si], h.t_ref)
-        hyps = sorted(new.values(), key=lambda h: h.cost)[:beam]
+                skips.append((key, SegHypothesis(h.state, h.steps, cost, h.misreads,
+                                                 h.skipped + [si], h.t_ref)))
+        merged = sorted(list(new.items()) + skips, key=lambda kv: kv[1].cost)
+        out: dict[bytes, SegHypothesis] = {}
+        for key, hh in merged:
+            if key not in out and len(out) < beam:
+                out[key] = hh
+        for key, hh in skips[:keep_skips]:
+            if key not in out:
+                out[key] = hh
+        hyps = sorted(out.values(), key=lambda h: h.cost)
         history.append(hyps)
         if progress:
             b = hyps[0]
             tag = "SKIP" if b.skipped and b.skipped[-1] == si else "-"
-            print(f"{'F' if forward else 'B'} seg {si:3d} {seg}  n={len(new)} cost={b.cost:.1f} "
+            print(f"{'F' if forward else 'B'} seg {si:3d} {seg}  n={len(cands)} cost={b.cost:.1f} "
                   f"moves={len(b.moves)} mis={b.misreads} skip={len(b.skipped)} {tag}", flush=True)
     return history
