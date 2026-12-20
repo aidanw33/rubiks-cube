@@ -52,5 +52,19 @@ def test_misread_is_skipped_not_explained_by_turns():
     assert 4 in best.skipped or best.misreads >= 2
 
 
+def test_reading_one_row_off_the_face_is_understood():
+    start = _scramble()
+    moves = ["R", "U", "R'", "U'", "F2", "L", "D'", "B"]
+    faces = ["F", "R", "U", "F", "R", "F", "L", "U"]
+    segs = _segments(start, moves, faces)
+    # The grid slid down a row: the face's middle and bottom rows, then a
+    # row of whatever is below; its middle cell is the face's bottom edge.
+    fo = segs[4].faces.popitem()[1]
+    shifted = fo.colors[3:9] + "OOO"
+    segs[4].faces = {shifted[4]: FaceObs(shifted, [True] * 9, 5)}
+    best = beam_search(segs, start, forward=True, beam=20, slack=10)[-1][0]
+    assert best.moves == moves
+
+
 def test_faces_constant_matches_cube():
     assert "".join(FACES) == "URFDLB"

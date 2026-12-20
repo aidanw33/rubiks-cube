@@ -393,10 +393,6 @@ _LGAMMA = np.array([__import__("math").lgamma(k + 1) for k in range(200)])
 # stickers, so short readings are cheap to ignore and full faces are not.
 GARBAGE_NATS = float(np.log(10))
 GARBAGE_PER_STICKER = float(np.log(0.96 * 6))
-
-
-def _garbage_cost(want: np.ndarray) -> float:
-    return GARBAGE_NATS + GARBAGE_PER_STICKER * len(want)
 ROTATION_NATS = 4.0  # reading turned against what its neighbours say
 
 
@@ -525,45 +521,95 @@ def allowed_rotations(seg, color: str, face_of) -> list[int]:
     return rots
 
 
-def _segment_obs(seg, face_of, min_known: int = 5):
-    """[(face, columns per rotation (4, k) into the face's nine slots, wanted
-    colors (k,), extra nats per rotation (4,))] for each readable face.
+# A grid can land one row or column off a face, straddling the edge with
+# its neighbour: then an edge sticker of the face sits in the middle cell,
+# and two rows of the reading belong to that face. Each reading is also tried
+# that way, at SHIFT_NATS (about 10% of readings, any of four directions),
+# with the third row left unexplained.
+SHIFT_NATS = float(np.log(40))
+_SHIFTS = ((-1, 0), (1, 0), (0, -1), (0, 1))
+
+
+@dataclass
+class _Reading:
+    garbage: float  # cost of calling the whole reading garbage
+    # (face, columns per rotation (4, k) into the face's nine slots, wanted
+    # colors (k,), extra nats per rotation (4,), extra nats for this reading)
+    alts: list
+
+
+def _segment_obs(seg, face_of, min_known: int = 5) -> list[_Reading]:
+    """Every readable face of a segment, with the ways it can be explained.
     Rotations the neighbouring faces rule out stay possible at ROTATION_NATS,
     since a neighbour reading can itself be wrong."""
     obs = []
     for color, fo in seg.faces.items():
-        if color not in face_of:
-            continue
-        cells = [i for i in range(9) if fo.known[i] and fo.colors[i] != "?" and i != 4]
+        known = [fo.known[i] and fo.colors[i] != "?" for i in range(9)]
+        cells = [i for i in range(9) if known[i] and i != 4]
         if len(cells) < min_known:
             continue
-        face = face_of[color]
-        want = np.array([COLOR_TO_INT[fo.colors[i]] for i in cells], np.int8)
-        rots = allowed_rotations(seg, color, face_of)
-        base = FACES.index(face) * 9
-        cols = np.stack([rotated_slots(face, r)[cells] - base for r in range(4)])
-        pen = np.array([0.0 if r in rots else ROTATION_NATS for r in range(4)])
-        obs.append((face, cols, want, pen))
+        alts = []
+        if color in face_of:
+            face = face_of[color]
+            want = np.array([COLOR_TO_INT[fo.colors[i]] for i in cells], np.int8)
+            rots = allowed_rotations(seg, color, face_of)
+            base = FACES.index(face) * 9
+            cols = np.stack([rotated_slots(face, r)[cells] - base for r in range(4)])
+            pen = np.array([0.0 if r in rots else ROTATION_NATS for r in range(4)])
+            alts.append((face, cols, want, pen, 0.0))
+        for dr, dc in _SHIFTS:
+            mid = 3 * (1 + dr) + (1 + dc)
+            if not known[mid] or fo.colors[mid] not in face_of:
+                continue
+            face = face_of[fo.colors[mid]]
+            true_cells, read_cells = [], []
+            for R in range(3):
+                for C in range(3):
+                    r2, c2 = R + dr, C + dc
+                    if (R, C) != (1, 1) and 0 <= r2 < 3 and 0 <= c2 < 3 and known[3 * r2 + c2]:
+                        true_cells.append(3 * R + C)
+                        read_cells.append(3 * r2 + c2)
+            if len(true_cells) < 4:
+                continue
+            want = np.array([COLOR_TO_INT[fo.colors[i]] for i in read_cells], np.int8)
+            base = FACES.index(face) * 9
+            cols = np.stack([rotated_slots(face, r)[true_cells] - base for r in range(4)])
+            extra = SHIFT_NATS + GARBAGE_PER_STICKER * (len(cells) - len(read_cells))
+            alts.append((face, cols, want, np.zeros(4), extra))
+        if alts:
+            obs.append(_Reading(GARBAGE_NATS + GARBAGE_PER_STICKER * len(cells), alts))
     return obs
 
 
-def _mismatches(face_states: dict, obs, allowed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(faces matched, total nats, misread stickers on matched faces) per candidate. Each face is matched at its
-    best rotation when it has at most ``allowed`` misread stickers and that is
-    cheaper than calling the face garbage; otherwise it counts as garbage.
+def _obs_faces(obs: list[_Reading]) -> set[str]:
+    return {a[0] for rd in obs for a in rd.alts}
+
+
+def _mismatches(face_states: dict, obs: list[_Reading], allowed: int):
+    """(readings matched, total nats, misread stickers on matched readings) per
+    candidate. Each reading takes its cheapest explanation with at most
+    ``allowed`` misread stickers, or counts as garbage when that is cheaper.
     face_states[face] holds the candidates' nine colors of that face."""
     matched = nats = misread = None
-    for face, cols, want, pen in obs:
-        fs = face_states[face]
-        per_rot = np.stack([(fs[:, c] != want).sum(axis=1) for c in cols])
-        cost = per_rot * MISREAD_NATS + pen[:, None]
-        best = cost.argmin(axis=0)
-        ar = np.arange(len(fs))
-        c, n = per_rot[best, ar], cost[best, ar]
-        g = _garbage_cost(want)
-        ok = (c <= allowed) & (n < g)
-        n = np.where(ok, n, g)
-        c = np.where(ok, c, 0)
+    for rd in obs:
+        best_n = best_c = None
+        for face, cols, want, pen, extra in rd.alts:
+            fs = face_states[face]
+            per_rot = np.stack([(fs[:, c] != want).sum(axis=1) for c in cols])
+            cost = per_rot * MISREAD_NATS + pen[:, None] + extra
+            k = cost.argmin(axis=0)
+            ar = np.arange(len(fs))
+            c, n = per_rot[k, ar], cost[k, ar]
+            n = np.where(c <= allowed, n, np.inf)
+            if best_n is None:
+                best_n, best_c = n, c
+            else:
+                better = n < best_n
+                best_n = np.where(better, n, best_n)
+                best_c = np.where(better, c, best_c)
+        ok = best_n < rd.garbage
+        n = np.where(ok, best_n, rd.garbage)
+        c = np.where(ok, best_c, 0)
         matched = ok.astype(np.int32) if matched is None else matched + ok
         nats = n if nats is None else nats + n
         misread = c if misread is None else misread + c
@@ -596,6 +642,7 @@ def beam_search(
     use_macros: bool = True,
     slack: float = 3.0,
     keep_skips: int = 5,
+    on_segment=None,
     first: int | None = None,
     last: int | None = None,
     progress: bool = False,
@@ -628,19 +675,22 @@ def beam_search(
         if not obs:
             history.append(hyps)
             continue
-        garbage = sum(_garbage_cost(want) for _, _, want, _ in obs)
+        garbage = sum(rd.garbage for rd in obs)
+        faces = _obs_faces(obs)
         # Candidates are kept as arrays and only the ones that make the beam
         # become hypotheses: (cost, parent, class, index into class).
         chunks: list[tuple[np.ndarray, int, int, np.ndarray, np.ndarray]] = []
-        best = None
+        # Calling every reading garbage is always possible, which bounds how
+        # far worth searching (and keeps a segment nothing explains cheap).
+        best = min(h.cost for h in hyps) + garbage
         for hi, h in enumerate(hyps):
             gap = (seg.t0 - h.t_ref) if forward else (h.t_ref - seg.t1)
             lbs = sorted(((c.min_cost(gap), ci) for ci, c in enumerate(classes)), key=lambda x: x[0])
             for lb, ci in lbs:
-                if best is not None and h.cost + lb > best + slack:
+                if h.cost + lb > best + slack:
                     break
                 cls = classes[ci]
-                face_states = {f: h.state[_face_columns(cls, f)] for f, *_ in obs}
+                face_states = {f: h.state[_face_columns(cls, f)] for f in faces}
                 good, bad_nats, nbad = _mismatches(face_states, obs, max_misreads_per_face)
                 hits = np.flatnonzero(good > 0)
                 if not len(hits):
@@ -648,9 +698,7 @@ def beam_search(
                 cost = (h.cost + cls.prior + bad_nats[hits]
                         + _poisson_cost(cls.nturns[hits], TURN_RATE * max(gap, 1 / 30)))
                 chunks.append((cost, hi, ci, hits, nbad[hits]))
-                m = float(cost.min())
-                if best is None or m < best:
-                    best = m
+                best = min(best, float(cost.min()))
         t_new = seg.t1 if forward else seg.t0
         cands: list[tuple[float, int, int, int, int]] = []
         for cost, hi, ci, hits, nbad in chunks:
@@ -697,6 +745,8 @@ def beam_search(
                 out[key] = hh
         hyps = sorted(out.values(), key=lambda h: h.cost)
         history.append(hyps)
+        if on_segment is not None:
+            on_segment(si, hyps)
         if progress:
             b = hyps[0]
             tag = "SKIP" if b.skipped and b.skipped[-1] == si else "-"
