@@ -446,7 +446,7 @@ class _LazyLabels:
 
 
 @lru_cache(maxsize=None)
-def step_classes(use_macros: bool = True, max_turns: int = 5) -> list[_StepClass]:
+def step_classes(use_macros: bool = True, max_turns: int = 5, macro_pairs: bool = True) -> list[_StepClass]:
     """Candidate explanations of one gap, grouped by how they are described."""
     from .algs import macro_library
 
@@ -469,7 +469,8 @@ def step_classes(use_macros: bool = True, max_turns: int = 5) -> list[_StepClass
         mixed = [(f"{a} + {n}", ma + mm) for a, ma in one for n, mm in macros]
         mixed += [(f"{n} + {a}", mm + ma) for a, ma in one for n, mm in macros]
         add(pick + TURN_CHOICE_COST + np.log(2), mixed)
-        add(2 * pick, [(f"{n1} + {n2}", m1 + m2) for n1, m1 in macros for n2, m2 in macros])
+        if macro_pairs:
+            add(2 * pick, [(f"{n1} + {n2}", m1 + m2) for n1, m1 in macros for n2, m2 in macros])
     return classes
 
 
@@ -523,18 +524,45 @@ def allowed_rotations(seg, color: str, face_of) -> list[int]:
 
 # A grid can land one row or column off a face, straddling the edge with
 # its neighbour: then an edge sticker of the face sits in the middle cell,
-# and two rows of the reading belong to that face. Each reading is also tried
-# that way, at SHIFT_NATS (about 10% of readings, any of four directions),
-# with the third row left unexplained.
+# two rows of the reading belong to that face and the third row is the
+# neighbouring face's stickers along the shared edge. Each reading is also
+# tried that way, at SHIFT_NATS (about 10% of readings, any of four sides).
 SHIFT_NATS = float(np.log(40))
 _SHIFTS = ((-1, 0), (1, 0), (0, -1), (0, 1))
+
+
+def _across(slot: int, face: str) -> int:
+    """The facelet on ``face`` of the piece that holds ``slot``."""
+    fi = FACES.index(face)
+    for piece in CORNER_SLOTS + EDGE_SLOTS:
+        if slot in piece:
+            return next(q for q in piece if q // 9 == fi)
+    raise ValueError("centre slot")
+
+
+@lru_cache(maxsize=None)
+def _shifted_slots(face: str, r: int, dr: int, dc: int, cells: tuple[int, ...]) -> np.ndarray:
+    """Slots seen by reading cells when the grid sits (dr, dc) cells off
+    ``face`` (rotated r on screen): true cell (R, C) is reading cell
+    (R + dr, C + dc); cells beyond the face show the neighbour across it."""
+    rs = rotated_slots(face, r)
+    out = []
+    for cell in cells:
+        R, C = cell // 3 - dr, cell % 3 - dc
+        if 0 <= R < 3 and 0 <= C < 3:
+            out.append(int(rs[3 * R + C]))
+            continue
+        side = 0 if R < 0 else 2 if R > 2 else 3 if C < 0 else 1
+        edge = int(rs[3 * min(max(R, 0), 2) + min(max(C, 0), 2)])
+        out.append(_across(edge, neighbour_across(face, r, side)))
+    return np.array(out)
 
 
 @dataclass
 class _Reading:
     garbage: float  # cost of calling the whole reading garbage
-    # (face, columns per rotation (4, k) into the face's nine slots, wanted
-    # colors (k,), extra nats per rotation (4,), extra nats for this reading)
+    # (slots per rotation (4, k) into the 54-slot state, wanted colors (k,),
+    # extra nats per rotation (4,), extra nats for this way of reading it)
     alts: list
 
 
@@ -553,36 +581,29 @@ def _segment_obs(seg, face_of, min_known: int = 5) -> list[_Reading]:
             face = face_of[color]
             want = np.array([COLOR_TO_INT[fo.colors[i]] for i in cells], np.int8)
             rots = allowed_rotations(seg, color, face_of)
-            base = FACES.index(face) * 9
-            cols = np.stack([rotated_slots(face, r)[cells] - base for r in range(4)])
+            slots = np.stack([rotated_slots(face, r)[cells] for r in range(4)])
             pen = np.array([0.0 if r in rots else ROTATION_NATS for r in range(4)])
-            alts.append((face, cols, want, pen, 0.0))
+            alts.append((slots, want, pen, 0.0))
         for dr, dc in _SHIFTS:
             mid = 3 * (1 + dr) + (1 + dc)
-            if not known[mid] or fo.colors[mid] not in face_of:
-                continue
-            face = face_of[fo.colors[mid]]
-            true_cells, read_cells = [], []
-            for R in range(3):
-                for C in range(3):
-                    r2, c2 = R + dr, C + dc
-                    if (R, C) != (1, 1) and 0 <= r2 < 3 and 0 <= c2 < 3 and known[3 * r2 + c2]:
-                        true_cells.append(3 * R + C)
-                        read_cells.append(3 * r2 + c2)
-            if len(true_cells) < 4:
-                continue
-            want = np.array([COLOR_TO_INT[fo.colors[i]] for i in read_cells], np.int8)
-            base = FACES.index(face) * 9
-            cols = np.stack([rotated_slots(face, r)[true_cells] - base for r in range(4)])
-            extra = SHIFT_NATS + GARBAGE_PER_STICKER * (len(cells) - len(read_cells))
-            alts.append((face, cols, want, np.zeros(4), extra))
+            # The face is named by the true centre's color, or, when a finger
+            # hides it, guessed from the reading's middle cell (often an edge
+            # of the same color on a nearly solved face).
+            names = {fo.colors[mid]} if known[mid] else {color}
+            sc = tuple(i for i in range(9) if known[i] and i != mid)
+            want = np.array([COLOR_TO_INT[fo.colors[i]] for i in sc], np.int8)
+            for name in names & set(face_of):
+                face = face_of[name]
+                slots = np.stack([_shifted_slots(face, r, dr, dc, sc) for r in range(4)])
+                alts.append((slots, want, np.zeros(4), SHIFT_NATS))
         if alts:
             obs.append(_Reading(GARBAGE_NATS + GARBAGE_PER_STICKER * len(cells), alts))
     return obs
 
 
-def _obs_faces(obs: list[_Reading]) -> set[str]:
-    return {a[0] for rd in obs for a in rd.alts}
+def _obs_faces(obs: list[_Reading]) -> list[str]:
+    used = sorted({int(q) // 9 for rd in obs for a in rd.alts for q in a[0].ravel()})
+    return [FACES[i] for i in used]
 
 
 def _mismatches(face_states: dict, obs: list[_Reading], allowed: int):
@@ -590,15 +611,19 @@ def _mismatches(face_states: dict, obs: list[_Reading], allowed: int):
     candidate. Each reading takes its cheapest explanation with at most
     ``allowed`` misread stickers, or counts as garbage when that is cheaper.
     face_states[face] holds the candidates' nine colors of that face."""
+    faces = list(face_states)
+    cols = np.full(54, -1)
+    for k, f in enumerate(faces):
+        cols[FACES.index(f) * 9: FACES.index(f) * 9 + 9] = np.arange(9) + 9 * k
+    allc = np.concatenate([face_states[f] for f in faces], axis=1)
     matched = nats = misread = None
     for rd in obs:
         best_n = best_c = None
-        for face, cols, want, pen, extra in rd.alts:
-            fs = face_states[face]
-            per_rot = np.stack([(fs[:, c] != want).sum(axis=1) for c in cols])
+        for slots, want, pen, extra in rd.alts:
+            per_rot = np.stack([(allc[:, cols[sl]] != want).sum(axis=1) for sl in slots])
             cost = per_rot * MISREAD_NATS + pen[:, None] + extra
             k = cost.argmin(axis=0)
-            ar = np.arange(len(fs))
+            ar = np.arange(len(allc))
             c, n = per_rot[k, ar], cost[k, ar]
             n = np.where(c <= allowed, n, np.inf)
             if best_n is None:
@@ -643,6 +668,7 @@ def beam_search(
     slack: float = 3.0,
     keep_skips: int = 5,
     on_segment=None,
+    macro_pairs: bool = True,
     first: int | None = None,
     last: int | None = None,
     progress: bool = False,
@@ -661,7 +687,7 @@ def beam_search(
     hypothesis's ``steps`` are always in forward time order.
     """
     face_of = _scheme_faces({f: known_state[FACES.index(f) * 9 + 4] for f in FACES})
-    classes = step_classes(use_macros)
+    classes = step_classes(use_macros, macro_pairs=macro_pairs)
     names = _macro_names()
     first = 0 if first is None else first
     last = len(segments) - 1 if last is None else last

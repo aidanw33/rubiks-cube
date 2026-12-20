@@ -2,7 +2,7 @@ import random
 
 from rubiks.cube import Cube
 from rubiks.observe import FaceObs, Segment
-from rubiks.track import FACES, beam_search, rotated_slots
+from rubiks.track import FACES, _shifted_slots, beam_search, rotated_slots
 
 SCHEME = {"U": "W", "D": "Y", "F": "G", "B": "B", "R": "R", "L": "O"}
 
@@ -57,13 +57,15 @@ def test_reading_one_row_off_the_face_is_understood():
     moves = ["R", "U", "R'", "U'", "F2", "L", "D'", "B"]
     faces = ["F", "R", "U", "F", "R", "F", "L", "U"]
     segs = _segments(start, moves, faces)
-    # The grid slid down a row: the face's middle and bottom rows, then a
-    # row of whatever is below; its middle cell is the face's bottom edge.
-    fo = segs[4].faces.popitem()[1]
-    shifted = fo.colors[3:9] + "OOO"
+    # The grid slid down a row off F: the face's middle and bottom rows, then
+    # D's row along the shared edge; its middle cell is F's bottom edge.
+    state = Cube(start).apply(" ".join(moves[:4])).state
+    shifted = "".join(state[q] for q in _shifted_slots("F", 0, -1, 0, tuple(range(9))))
+    assert shifted[:6] == state[21:27]
     segs[4].faces = {shifted[4]: FaceObs(shifted, [True] * 9, 5)}
     best = beam_search(segs, start, forward=True, beam=20, slack=10)[-1][0]
     assert best.moves == moves
+    assert not best.skipped
 
 
 def test_faces_constant_matches_cube():
