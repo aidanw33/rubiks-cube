@@ -6,3 +6,10 @@ __pycache__/
 .env
 dist/
 build/
+
+# Solve videos and generated debug output stay local.
+*.mov
+*.mp4
+*.MOV
+*.MP4
+out/
