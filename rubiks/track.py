@@ -685,6 +685,9 @@ def beam_search(
     known_state may also be a list of (state, cost) pairs: several possible
     cubes to start from, each with a prior cost (all must share centres).
 
+    on_segment(si, hyps) is called after each segment; a truthy return stops
+    the search there.
+
     Returns the beam after every processed segment, in processing order, so
     forward and backward runs can be matched segment by segment. Each
     hypothesis's ``steps`` are always in forward time order.
@@ -776,8 +779,8 @@ def beam_search(
                 out[key] = hh
         hyps = sorted(out.values(), key=lambda h: h.cost)
         history.append(hyps)
-        if on_segment is not None:
-            on_segment(si, hyps)
+        if on_segment is not None and on_segment(si, hyps):
+            break  # the caller asked to stop
         if progress:
             b = hyps[0]
             tag = "SKIP" if b.skipped and b.skipped[-1] == si else "-"

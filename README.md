@@ -4,6 +4,48 @@ Track the movements of a Rubik's cube as it is solved: turn a video of a
 solve into a **solve file** (starting state + timed move list) for later
 algorithm analysis. Everything runs locally with OpenCV and NumPy.
 
+## Quick start: video to replay
+
+```bash
+git clone https://github.com/aidanw33/rubiks-cube && cd rubiks-cube
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python -m rubiks ~/Documents/Untitled.mov
+```
+
+That one command reads the video, reconstructs the scramble and every
+turn, writes `out/Untitled/solve.json` and `out/Untitled/replay.html`, and
+opens the replay in your browser. Nothing is done by hand and nothing
+leaves your machine. Options: `--out DIR`, `--workers N` (frame-reading
+processes), `--beam N` (lower is faster, higher follows the cube better),
+`--no-open`.
+
+What the video needs:
+
+- **Show all six faces before the first turn** (inspection). The scramble
+  is read from those views; without them the command stops with an error.
+- **End on the solved cube**, held still for a second or two. That gives a
+  known state to track backward from.
+- Good light, the cube filling a good part of the frame, and as little
+  table or background with cube-like colors as possible.
+
+Run time on a laptop is roughly a few minutes to read the frames and
+10–30 minutes to track, depending on the solve's length. The first run
+also builds about 70 MB of tables for the two-phase solver (kept in
+`~/.cache/rubiks`), which takes a while once. Running the same video again
+reuses the cached frame readings.
+
+How it works: the vision pass reads faces in every frame; steady runs of
+readings become segments. A beam search follows the turns forward from the
+scramble. If the video ends solved, the tool also finds the moment the
+first two layers are done (scoring all 62,208 last-layer cases against the
+readings), tracks the last layer from there with known algorithms (beginner
+corner swaps and twists, or CFOP OLL/PLL), and tracks the first two layers
+backward from that moment. Where the two tracks meet, the solve is fully
+tracked. Where neither could follow the cube, a short computed path joins
+them; those moves have confidence 0 and their phase is named
+"not tracked (bridge)", so the replay shows exactly which part is real.
+
 ## Pipeline
 
 1. **Detect stickers** in each frame (`rubiks/vision/stickers.py`).
@@ -27,6 +69,13 @@ the end state, with visible stickers used as checks.
 | `rubiks/solvefile.py` | Solve-file format (JSON), load/save/check, start-from-end |
 | `rubiks/infer.py` | Simulator search for the moves that explain an observation |
 | `rubiks/vision/` | Sticker detection, grid fitting, color calibration, video reader |
+| `rubiks/__main__.py` | `python -m rubiks VIDEO`: the whole pipeline, video to solve file and replay |
+| `rubiks/reconstruct.py` | Orchestration: scramble, tracks, joining, solve-file assembly |
+| `rubiks/frames.py` | Parallel, cached vision pass over every frame |
+| `rubiks/track.py` | Beam search over turns between segments of steady readings |
+| `rubiks/lastlayer.py` | Finds when the first two layers are done and the last-layer case |
+| `rubiks/vocab.py` | Tracking with a fixed vocabulary of algorithms |
+| `rubiks/bridge.py` | Two-phase solver path between two states (for untracked gaps) |
 | `scripts/read_video.py` | Run the reader on a video and write debug output |
 | `viewer/` | 3D replay viewer for solve files (open `viewer/index.html`) |
 | `scripts/build_viewer.py` | Bundle the viewer and one solve file into a single shareable HTML |
