@@ -11,41 +11,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from rubiks.replay import VIEWER, _js_literal, build_html  # noqa: E402
 from rubiks.solvefile import SolveFile  # noqa: E402
-
-VIEWER = ROOT / "viewer"
-
-
-def _js_literal(obj) -> str:
-    # Keep "</script>" and friends from ending the inline script early.
-    return json.dumps(obj, indent=1).replace("</", "<\\/")
-
-
-def build_html(solve: dict, name: str) -> str:
-    html = (VIEWER / "index.html").read_text()
-
-    def inline_script(match: re.Match) -> str:
-        src = match.group(1)
-        if src == "sample-solve.js":
-            body = (
-                f"window.EMBEDDED_SOLVE = {_js_literal(solve)};\n"
-                f"window.EMBEDDED_SOLVE_NAME = {_js_literal(name)};"
-            )
-        else:
-            body = (VIEWER / src).read_text()
-        return "<script>\n" + body.replace("</script", "<\\/script") + "\n</script>"
-
-    html = re.sub(r'<script src="([^"]+)"></script>', inline_script, html)
-    css = (VIEWER / "style.css").read_text()
-    html = html.replace('<link rel="stylesheet" href="style.css">', f"<style>\n{css}</style>")
-    return html
 
 
 def main() -> None:
