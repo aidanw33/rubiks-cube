@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solve replay</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Solve replay</h1>
+  <span id="file-name" class="muted">No solve loaded</span>
+  <label class="button" title="Open a solve file (.json)">
+    Open solve file
+    <input id="file-input" type="file" accept=".json,application/json" hidden>
+  </label>
+  <button id="sample-btn" type="button" title="Load the built-in example solve">Load example</button>
+</header>
+
+<main>
+  <section id="stage">
+    <canvas id="cube" aria-label="3D cube"></canvas>
+    <div id="now">
+      <div id="now-move">&nbsp;</div>
+      <div id="now-detail" class="muted">&nbsp;</div>
+    </div>
+    <div id="hint" class="muted">Drag to look around. Scroll to zoom. Double-click to reset the view.</div>
+    <div id="drop-overlay" hidden>Drop a solve file to load it</div>
+  </section>
+
+  <aside id="side">
+    <div id="warnings" hidden></div>
+    <h2>Moves <span id="move-count" class="muted"></span></h2>
+    <div id="moves"></div>
+    <h2>All six faces</h2>
+    <div id="net" aria-label="Unfolded cube"></div>
+    <dl id="facts"></dl>
+  </aside>
+</main>
+
+<footer id="controls">
+  <button id="first-btn" type="button" title="Back to the start (Home)">&#x23EE;</button>
+  <button id="prev-btn" type="button" title="Undo one move (Left arrow)">&#x23F4;</button>
+  <button id="play-btn" type="button" title="Play or pause (Space)">&#x25B6;</button>
+  <button id="next-btn" type="button" title="Do the next move (Right arrow)">&#x23F5;</button>
+  <button id="last-btn" type="button" title="Jump to the end (End)">&#x23ED;</button>
+  <input id="scrubber" type="range" min="0" max="0" value="0" aria-label="Move position">
+  <span id="position" class="muted">0 / 0</span>
+  <label>Speed
+    <select id="speed">
+      <option value="0.25">0.25x</option>
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+      <option value="4">4x</option>
+    </select>
+  </label>
+  <label title="Use the times recorded in the solve file, so pauses and fast bursts look like the real solve">
+    <input id="real-time" type="checkbox"> Recorded timing
+  </label>
+</footer>
+
+<script src="vendor/three.min.js"></script>
+<script src="cube-core.js"></script>
+<script src="sample-solve.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>

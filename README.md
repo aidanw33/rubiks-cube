@@ -28,6 +28,9 @@ the end state, with visible stickers used as checks.
 | `rubiks/infer.py` | Simulator search for the moves that explain an observation |
 | `rubiks/vision/` | Sticker detection, grid fitting, color calibration, video reader |
 | `scripts/read_video.py` | Run the reader on a video and write debug output |
+| `viewer/` | 3D replay viewer for solve files (open `viewer/index.html`) |
+| `scripts/build_viewer.py` | Bundle the viewer and one solve file into a single shareable HTML |
+| `examples/` | Example solve file |
 
 ## Usage
 
@@ -69,4 +72,34 @@ print(c.net())
 }
 ```
 
-See `rubiks/solvefile.py` for field details.
+See `rubiks/solvefile.py` for field details. A phase's `end_move` is
+inclusive.
+
+## Replay viewer
+
+Open `viewer/index.html` in a browser (double-click works, no server or
+internet needed). It starts on the example solve; use **Open solve file** or
+drag a `.json` solve file onto the page to load your own.
+
+* The 3D cube turns each layer as the move plays, whole-cube rotations
+  included. Drag to look around, scroll to zoom, double-click to reset.
+* Play/pause, step forward and back, scrub, or click any move in the list
+  to jump there. Keys: Space, Left/Right arrows, Home/End.
+* **Recorded timing** replays with the gaps from each move's `t`, so pauses
+  and fast bursts look like the real solve.
+* The side panel groups moves by phase, underlines moves with confidence
+  below 50%, and shows all six faces as an unfolded net.
+* It warns if replaying the moves from `start_state` does not give
+  `end_state`, and fills in `start_state` from `end_state` when only that is
+  known.
+
+To get one file you can share or keep next to a video:
+
+```bash
+python scripts/build_viewer.py out/solve.json -o out/replay.html
+```
+
+`viewer/cube-core.js` mirrors `rubiks/cube.py`; `tests/test_viewer_core.py`
+checks they agree (needs Node). After editing the example, regenerate the
+viewer's built-in copy with
+`python scripts/build_viewer.py examples/example_solve.json --sample`.
