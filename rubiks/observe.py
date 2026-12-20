@@ -42,6 +42,9 @@ class Segment:
     t1: float
     faces: dict[str, FaceObs] = field(default_factory=dict)  # center color -> obs
     n_frames: int = 0
+    # (color A, side of A in A's segment orientation, color B): face B was
+    # seen touching that side of face A in the same frame.
+    adjacent: set = field(default_factory=set)
 
     def __str__(self) -> str:
         fs = " ".join(f"[{c}]{o.text()}x{o.n}" for c, o in self.faces.items())
@@ -53,20 +56,48 @@ def _full_span(detected: np.ndarray) -> bool:
 
 
 def frame_faces(rec: list[dict], model: ColorModel, min_conf: float = 0.25,
-                min_detected: int = 5) -> list[tuple[str, list[bool]]]:
-    """Classified, trustworthy faces of one frame: (9 colors, known mask)."""
+                min_detected: int = 3, fill_conf: float = 0.45,
+                with_geometry: bool = False) -> list[tuple]:
+    """Classified, trustworthy faces of one frame: (9 colors, known mask).
+
+    A face is used only when its 3x3 window is certain (detected stickers
+    span all rows and columns, or three or more inner junctions pin it).
+    Cells with a detected sticker are known when the color is confident.
+    Cells without one (often a finger) are known only when the color is very
+    confident and not white, since skin reads as white.
+    """
     out = []
     for f in rec:
         det = f["detected"]
-        if det.sum() < min_detected or not _full_span(det) or not det[1, 1]:
+        certain = f.get("certain", _full_span(det))
+        if det.sum() < min_detected or not certain:
             continue
         letters, conf = model.classify(f["bgr"])
         if conf[1, 1] < min_conf:
             continue
         colors = "".join(letters.ravel())
-        known = list((conf.ravel() >= min_conf) & det.ravel())
-        out.append((colors, known))
+        c, d = conf.ravel(), det.ravel()
+        known = [(d[i] and c[i] >= min_conf) or (not d[i] and c[i] >= fill_conf and colors[i] != "W")
+                 for i in range(9)]
+        known[4] = True
+        if with_geometry:
+            center = f["origin"] + f["a"] + f["b"]
+            out.append((colors, known, center, f["a"], f["b"]))
+        else:
+            out.append((colors, known))
     return out
+
+
+SIDE_CELLS = (1, 5, 7, 3)  # middle cell of the top, right, bottom, left side
+
+
+def side_towards(center, a, b, other_center) -> int:
+    """Which side of a face (0 top, 1 right, 2 bottom, 3 left in the reading's
+    orientation) faces another face's centre."""
+    va, vb = np.linalg.solve(np.column_stack([a, b]), np.asarray(other_center) - center)
+    if abs(va) > abs(vb):
+        return 1 if va > 0 else 3
+    return 2 if vb > 0 else 0
 
 
 def _compare(ref: FaceObs, colors: str, known: list[bool]) -> tuple[int, int, int]:
@@ -113,9 +144,10 @@ def build_segments(
         cur = None
 
     for frame, t, rec in frames:
-        faces = frame_faces(rec, model)
-        if not faces:
+        geo = frame_faces(rec, model, with_geometry=True)
+        if not geo:
             continue
+        faces = [(g[0], g[1]) for g in geo]
         if cur is not None and frame - last_frame > max_frame_gap:
             close()
         if cur is not None:
@@ -135,6 +167,7 @@ def build_segments(
         if cur is None:
             cur = Segment(frame, frame, t, t)
             votes = {}
+        ks = {}
         for colors, known in faces:
             c = colors[4]
             if c in cur.faces:
@@ -143,6 +176,7 @@ def build_segments(
                 cur.faces[c] = FaceObs(colors, list(known), 0)
                 votes[c] = [Counter() for _ in range(9)]
                 k = 0
+            ks[c] = k
             rc = rotate_reading(colors, k)
             rk = np.rot90(np.array(known).reshape(3, 3), -k).ravel()
             obs = cur.faces[c]
@@ -153,6 +187,13 @@ def build_segments(
                     if not obs.known[i]:
                         obs.colors = obs.colors[:i] + rc[i] + obs.colors[i + 1:]
                         obs.known[i] = True
+        # Faces seen together: record which side of each touches the other.
+        for i, (ca, _, cen_a, a_a, b_a) in enumerate(geo):
+            for j, (cb, _, cen_b, _, _) in enumerate(geo):
+                if i == j or ca[4] == cb[4] or ca[4] not in ks:
+                    continue
+                side = side_towards(cen_a, a_a, b_a, cen_b)
+                cur.adjacent.add((ca[4], (side + ks[ca[4]]) % 4, cb[4]))
         cur.end_frame, cur.t1 = frame, t
         cur.n_frames += 1
         last_frame = frame

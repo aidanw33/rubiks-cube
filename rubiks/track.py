@@ -383,12 +383,17 @@ class _StepClass:
         return float(self.cost(gap).min())
 
 
-def _poisson_cost(k: np.ndarray, lam: float) -> np.ndarray:
-    from math import lgamma
+_LGAMMA = np.array([__import__("math").lgamma(k + 1) for k in range(200)])
 
-    k = np.asarray(k, float)
-    lg = np.array([lgamma(x + 1) for x in np.atleast_1d(k)]).reshape(k.shape)
-    return lam - k * np.log(lam) + lg
+# Cost of ignoring one segment's readings entirely (a misplaced grid, a face
+# read across the edge between two faces). Cheaper than inventing two turns
+# to go there and back.
+SKIP_NATS = 9.0
+
+
+def _poisson_cost(k: np.ndarray, lam: float) -> np.ndarray:
+    k = np.asarray(k)
+    return lam - k * np.log(lam) + _LGAMMA[np.minimum(k, 199)]
 
 
 def _perm_of(moves) -> np.ndarray:
@@ -434,14 +439,40 @@ class SegHypothesis:
     cost: float = 0.0
     misreads: int = 0
     skipped: list[int] = field(default_factory=list)
+    t_ref: float = 0.0  # start time of the last segment this hypothesis explained
 
     @property
     def moves(self) -> list[str]:
         return [m for _, _, mv in self.steps for m in mv]
 
 
+def neighbour_across(face: str, r: int, side: int) -> str:
+    """Cube face beyond a side (0 top, 1 right, 2 bottom, 3 left) of a face
+    reading that is the face rotated r quarter turns on screen."""
+    from .observe import SIDE_CELLS
+
+    slot = int(rotated_slots(face, r)[SIDE_CELLS[side]])
+    for e in EDGE_SLOTS:
+        if slot in e:
+            other = e[0] if e[1] == slot else e[1]
+            return FACES[other // 9]
+    raise ValueError("not an edge slot")
+
+
+def allowed_rotations(seg, color: str, face_of) -> list[int]:
+    """Rotations of a face reading consistent with the faces seen beside it."""
+    rots = [0, 1, 2, 3]
+    for ca, side, cb in getattr(seg, "adjacent", ()):
+        if ca != color or cb not in face_of:
+            continue
+        ok = [r for r in rots if neighbour_across(face_of[ca], r, side) == face_of[cb]]
+        if ok:
+            rots = ok
+    return rots
+
+
 def _segment_obs(seg, face_of, min_known: int = 5):
-    """[(slots per rotation (4, k), wanted colors (k,))] for each face."""
+    """[(slots per allowed rotation (R, k), wanted colors (k,))] for each face."""
     obs = []
     for color, fo in seg.faces.items():
         if color not in face_of:
@@ -450,7 +481,8 @@ def _segment_obs(seg, face_of, min_known: int = 5):
         if len(cells) < min_known:
             continue
         want = np.array([COLOR_TO_INT[fo.colors[i]] for i in cells], np.int8)
-        slots = np.stack([rotated_slots(face_of[color], r)[cells] for r in range(4)])
+        rots = allowed_rotations(seg, color, face_of)
+        slots = np.stack([rotated_slots(face_of[color], r)[cells] for r in rots])
         obs.append((slots, want))
     return obs
 
@@ -463,68 +495,110 @@ def _mismatches(states: np.ndarray, obs) -> np.ndarray:
     return total
 
 
-def search_segments_from_end(
+def search_segments_from_end(segments, end_state: str, **kw) -> list[SegHypothesis]:
+    """Backward search from a known end state (see beam_search)."""
+    return beam_search(segments, end_state, forward=False, **kw)[-1]
+
+
+def search_segments_from_start(segments, start_state: str, **kw) -> list[SegHypothesis]:
+    """Forward search from a known start state (see beam_search)."""
+    return beam_search(segments, start_state, forward=True, **kw)[-1]
+
+
+@lru_cache(maxsize=None)
+def _macro_names() -> dict[tuple[str, ...], str]:
+    from .algs import macro_library
+
+    return {m.moves: m.name for m in macro_library()}
+
+
+def beam_search(
     segments,
-    end_state: str,
+    known_state: str,
+    forward: bool,
     beam: int = 30,
     max_misreads_per_face: int = 2,
     use_macros: bool = True,
     slack: float = 3.0,
+    first: int | None = None,
+    last: int | None = None,
     progress: bool = False,
-) -> list[SegHypothesis]:
-    """Undo moves from the known end state back through every segment.
+) -> list[list[SegHypothesis]]:
+    """Explain segments one by one, starting from a fully known cube.
 
-    Returns hypotheses (best first) whose ``state`` is the cube at the first
-    usable segment, i.e. the starting state, and whose ``steps`` are the
-    forward moves. Segments nothing explains are skipped and recorded.
+    forward=False walks from the last segment back to the first, undoing
+    moves from known_state (the solved end). forward=True walks from the
+    first segment onwards, applying moves to known_state (the scramble).
+    Each hypothesis is a fully known cube at the current segment; for each
+    segment it tries the candidate step classes cheapest first, keeps the
+    best ``beam`` hypotheses, and may skip a segment at SKIP_NATS.
+
+    Returns the beam after every processed segment, in processing order, so
+    forward and backward runs can be matched segment by segment. Each
+    hypothesis's ``steps`` are always in forward time order.
     """
-    face_of = _scheme_faces({f: end_state[FACES.index(f) * 9 + 4] for f in FACES})
+    face_of = _scheme_faces({f: known_state[FACES.index(f) * 9 + 4] for f in FACES})
     classes = step_classes(use_macros)
-    hyps = [SegHypothesis(state_to_ints(end_state), [])]
-    later_t0 = segments[-1].t1 if segments else 0.0
-    for si in range(len(segments) - 1, -1, -1):
+    names = _macro_names()
+    first = 0 if first is None else first
+    last = len(segments) - 1 if last is None else last
+    order = range(first, last + 1) if forward else range(last, first - 1, -1)
+    t0 = segments[first].t0 if forward else segments[last].t1
+    hyps = [SegHypothesis(state_to_ints(known_state), [], t_ref=t0)]
+    history: list[list[SegHypothesis]] = []
+    for si in order:
         seg = segments[si]
         obs = _segment_obs(seg, face_of)
         if not obs:
+            history.append(hyps)
             continue
-        gap = later_t0 - seg.t1
         allowed = max_misreads_per_face * len(obs)
         new: dict[bytes, SegHypothesis] = {}
-        floor = min(h.cost for h in hyps)
         best = None
-        order = sorted(classes, key=lambda c: c.min_cost(gap))
-        for cls in order:
-            lb = cls.min_cost(gap)
-            if best is not None and floor + lb > best + slack:
-                break
-            step_cost = cls.cost(gap)
-            for h in hyps:
+        for h in hyps:
+            gap = (seg.t0 - h.t_ref) if forward else (h.t_ref - seg.t1)
+            lbs = sorted(((c.min_cost(gap), c) for c in classes), key=lambda x: x[0])
+            for lb, cls in lbs:
                 if best is not None and h.cost + lb > best + slack:
-                    continue
+                    break
                 states = h.state[cls.back]
                 bad = _mismatches(states, obs)
-                for idx in np.flatnonzero(bad <= allowed):
+                hits = np.flatnonzero(bad <= allowed)
+                if not len(hits):
+                    continue
+                step_cost = cls.prior + _poisson_cost(cls.nturns[hits], TURN_RATE * max(gap, 1 / 30))
+                for idx, sc in zip(hits, step_cost):
                     label, fwd = cls.labels[idx]
-                    cost = h.cost + float(step_cost[idx]) + MISREAD_NATS * int(bad[idx])
+                    cost = h.cost + float(sc) + MISREAD_NATS * int(bad[idx])
                     key = states[idx].tobytes()
                     if key in new and new[key].cost <= cost:
                         continue
-                    step = [(si, label, fwd)] if fwd else []
-                    new[key] = SegHypothesis(states[idx].copy(), step + h.steps, cost,
-                                             h.misreads + int(bad[idx]), list(h.skipped))
+                    if forward:
+                        # back[idx] applies the inverse of fwd, which is what
+                        # happened going forward in time.
+                        moves = tuple(_invert_seq(fwd))
+                        lab = names.get(moves, " ".join(moves)) if fwd else ""
+                        steps = h.steps + ([(si, lab, moves)] if moves else [])
+                    else:
+                        steps = ([(si, label, fwd)] if fwd else []) + h.steps
+                    t_ref = seg.t1 if forward else seg.t0
+                    new[key] = SegHypothesis(states[idx].copy(), steps, cost,
+                                             h.misreads + int(bad[idx]), list(h.skipped), t_ref)
                     if best is None or cost < best:
                         best = cost
-        if not new:
-            for h in hyps:
-                h.skipped.append(si)
-            if progress:
-                print(f"seg {si:3d} {seg}  -- skipped")
-            continue
-        later_t0 = seg.t0
+        # Any segment may be ignored, at a price, so one bad reading can't
+        # force invented turns.
+        for h in hyps:
+            key = h.state.tobytes()
+            cost = h.cost + SKIP_NATS
+            if key not in new or new[key].cost > cost:
+                new[key] = SegHypothesis(h.state, h.steps, cost, h.misreads,
+                                         h.skipped + [si], h.t_ref)
         hyps = sorted(new.values(), key=lambda h: h.cost)[:beam]
+        history.append(hyps)
         if progress:
             b = hyps[0]
-            print(f"seg {si:3d} {seg}  n={len(new)} cost={b.cost:.1f} moves={len(b.moves)} "
-                  f"mis={b.misreads} step={b.steps[0][1] if b.steps and b.steps[0][0] == si else '-'}",
-                  flush=True)
-    return hyps
+            tag = "SKIP" if b.skipped and b.skipped[-1] == si else "-"
+            print(f"{'F' if forward else 'B'} seg {si:3d} {seg}  n={len(new)} cost={b.cost:.1f} "
+                  f"moves={len(b.moves)} mis={b.misreads} skip={len(b.skipped)} {tag}", flush=True)
+    return history

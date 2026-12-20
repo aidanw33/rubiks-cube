@@ -296,3 +296,72 @@ def validate_state(state: str) -> list[str]:
     if want_e != have_e:
         problems.append("edge pieces do not match the center color scheme")
     return problems
+
+
+def _ud_fb_rank(face: str) -> int:
+    return {"U": 0, "D": 0, "F": 1, "B": 1}.get(face, 2)
+
+
+def is_solvable(state: str) -> bool:
+    """True if the state can be reached from solved by turning faces.
+
+    Checks the pieces (validate_state), corner twist sum (mod 3), edge flip
+    sum (mod 2) and that corner and edge permutation parities agree.
+    """
+    if validate_state(state):
+        return False
+    centers = Cube(state).centers()
+    color_face = {c: f for f, c in centers.items()}
+    solved = Cube.solved(centers).state
+
+    def slot_order(slot):
+        # Reference facelet first: U/D facelet, else F/B facelet.
+        return sorted(slot, key=lambda i: _ud_fb_rank(FACES[i // 9]))
+
+    def analyse(slots):
+        home = {frozenset(solved[i] for i in s): k for k, s in enumerate(slots)}
+        perm, ori = [], []
+        for s in slots:
+            s = slot_order(s)
+            colors = [state[i] for i in s]
+            perm.append(home[frozenset(colors)])
+            ranks = [_ud_fb_rank(color_face[c]) for c in colors]
+            ori.append(ranks.index(min(ranks)))
+        return perm, ori
+
+    def parity(p):
+        p, seen, par = list(p), set(), 0
+        for i in range(len(p)):
+            if i in seen:
+                continue
+            j, n = i, 0
+            while j not in seen:
+                seen.add(j)
+                j = p[j]
+                n += 1
+            par ^= (n - 1) & 1
+        return par
+
+    cp, _ = analyse(CORNERS)
+    ep, eo = analyse(EDGES)
+    # Corner twist: index of the U/D sticker within the slot read clockwise.
+    twist = 0
+    for s in CORNERS:
+        s = _clockwise(s)
+        colors = [state[i] for i in s]
+        ranks = [_ud_fb_rank(color_face[c]) for c in colors]
+        twist += ranks.index(0)
+    return twist % 3 == 0 and sum(eo) % 2 == 0 and parity(cp) == parity(ep)
+
+
+def _clockwise(slot) -> list[int]:
+    """Corner facelets starting at its U/D facelet, then clockwise around the corner."""
+    s = sorted(slot, key=lambda i: _ud_fb_rank(FACES[i // 9]))
+    ud, x, y = s
+    p = POSITIONS[ud]
+    n = [NORMALS[i] for i in (ud, x, y)]
+    # Clockwise seen from outside the corner: (n_ud x n_x) . corner position > 0
+    # means x comes after ud when going counter-clockwise, so swap.
+    if np.dot(np.cross(n[0], n[1]), p) > 0:
+        return [ud, y, x]
+    return [ud, x, y]

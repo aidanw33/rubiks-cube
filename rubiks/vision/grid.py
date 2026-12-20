@@ -28,6 +28,13 @@ class FaceGrid:
     b: np.ndarray  # step to the next row
     detected: np.ndarray  # (3, 3) bool, a sticker was found in that cell
     stickers: list[Sticker] = field(default_factory=list)
+    n_junctions: int = 0  # inner sticker corners (of 4) that support the grid
+
+    @property
+    def window_certain(self) -> bool:
+        """True when the 3x3 window can't be off by a row or column."""
+        span = self.detected.any(axis=0).all() and self.detected.any(axis=1).all()
+        return bool(span or self.n_junctions >= 3)
 
     def cell_center(self, row: int, col: int) -> np.ndarray:
         return self.origin + col * self.a + row * self.b
@@ -92,6 +99,11 @@ def _best_window(ij_int: np.ndarray) -> tuple[int, int, np.ndarray]:
     return best
 
 
+# Every face needs at least this many detected stickers (junctions alone
+# also fire on wood grain and knuckles).
+MIN_STICKERS_PER_FACE = 2
+# Largest plausible sticker pitch in pixels at 1280x720.
+MAX_CELL_PX = 80.0
 # Max jump in mean shape misfit between one row/column and the others.
 ODD_LINE_STEP = 0.33
 # A sticker fills about this fraction of its cell's side (the rest is gap).
@@ -121,75 +133,154 @@ def _shape_fit(stickers: list[Sticker], a: np.ndarray, b: np.ndarray) -> np.ndar
     return out
 
 
+def _junction_hypotheses(J: np.ndarray, tol: float = 0.2):
+    """Lattices from four junctions forming a parallelogram (a face's inner corners)."""
+    out = []
+    n = len(J)
+    for k in range(n):
+        d = J - J[k]
+        dist = np.linalg.norm(d, axis=1)
+        nb = [q for q in range(n) if q != k and 12 < dist[q] < 110]
+        for q1, q2 in combinations(nb, 2):
+            a, b = d[q1], d[q2]
+            if abs(_cross(a, b)) < 1e-6:
+                continue
+            cos = abs(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
+            ratio = np.linalg.norm(a) / np.linalg.norm(b)
+            if cos > 0.8 or not (0.3 < ratio < 3.3):
+                continue
+            far = J[k] + a + b
+            if np.min(np.linalg.norm(J - far, axis=1)) > tol * min(np.linalg.norm(a), np.linalg.norm(b)):
+                continue
+            out.append((J[k] - 0.5 * (a + b), a, b))
+    return out
+
+
+def _window_counts(ij_int, ok, jj_int, jok):
+    """Best 3x3 window: stickers at integer cells 0..2 and junctions at 0..1."""
+    cand_i = set()
+    cand_j = set()
+    for i, j in ij_int[ok]:
+        cand_i.update(range(i - 2, i + 1))
+        cand_j.update(range(j - 2, j + 1))
+    for i, j in jj_int[jok]:
+        cand_i.update(range(i - 1, i + 1))
+        cand_j.update(range(j - 1, j + 1))
+    best = (-1, 0, 0, None, None)
+    for i0 in cand_i:
+        for j0 in cand_j:
+            ins = ok & (ij_int[:, 0] >= i0) & (ij_int[:, 0] < i0 + 3) \
+                & (ij_int[:, 1] >= j0) & (ij_int[:, 1] < j0 + 3)
+            jin = jok & (jj_int[:, 0] >= i0) & (jj_int[:, 0] < i0 + 2) \
+                & (jj_int[:, 1] >= j0) & (jj_int[:, 1] < j0 + 2)
+            score = len({tuple(c) for c in ij_int[ins]}) + len({tuple(c) for c in jj_int[jin]})
+            if score > best[0]:
+                best = (score, i0, j0, ins, jin)
+    return best
+
+
 def fit_face(
     stickers: list[Sticker],
+    junctions: np.ndarray | None = None,
     tol: float = 0.22,
-    min_stickers: int = 4,
+    min_evidence: int = 4,
     max_shape_misfit: float = 1.9,
 ) -> FaceGrid | None:
-    """Fit the single best 3x3 face to the given stickers.
+    """Fit the single best 3x3 face to sticker and junction detections.
 
-    Lattice hypotheses come from a sticker and two of its neighbours. A
-    neighbour is found by Mahalanobis distance under the sticker's own shape,
-    so it works for faces seen at an angle. A sticker only counts for a
-    lattice if its shape matches the lattice's cell shape, which keeps a grid
-    from straddling two faces of the cube.
+    Lattice hypotheses come from a sticker and two of its neighbours (found
+    by Mahalanobis distance under the sticker's own shape, so tilted faces
+    work) and from four junctions forming a parallelogram. A sticker only
+    counts if its shape matches the lattice's cell shape, which keeps a grid
+    from straddling two faces. Junctions sit at half-integer lattice points
+    and pin the 3x3 window.
     """
-    if len(stickers) < min_stickers:
-        return None
-    pts = np.array([s.center for s in stickers])
+    J = np.zeros((0, 2)) if junctions is None or len(junctions) == 0 else np.asarray(junctions, float)
+    pts = np.array([s.center for s in stickers]).reshape(-1, 2)
     n = len(stickers)
+    if n + len(J) < min_evidence:
+        return None
 
-    best = None
-    best_score = 0.0
+    hyps = []
     for k in range(n):
         d = pts - pts[k]
         maha = _mahalanobis(d, stickers[k].cov)
         nb = [j for j in range(n) if j != k and 3.2 < maha[j] < 5.0]
         for j1, j2 in combinations(nb, 2):
-            a, b = d[j1], d[j2]
-            cross = abs(_cross(a, b))
-            if cross < 1e-6:
-                continue
-            cos = abs(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
-            ratio = np.linalg.norm(a) / np.linalg.norm(b)
-            if cos > 0.85 or not (0.3 < ratio < 3.3):
-                continue
-            ij = _lattice_coords(pts, pts[k], a, b)
+            hyps.append((pts[k], d[j1], d[j2]))
+    if len(J) >= 4:
+        hyps += _junction_hypotheses(J)
+
+    best = None
+    best_score = 0.0
+    for origin, a, b in hyps:
+        if abs(_cross(a, b)) < 1e-6:
+            continue
+        cos = abs(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
+        ratio = np.linalg.norm(a) / np.linalg.norm(b)
+        if cos > 0.85 or not (0.3 < ratio < 3.3):
+            continue
+        if max(np.linalg.norm(a), np.linalg.norm(b)) > MAX_CELL_PX:
+            continue
+        if n:
+            ij = _lattice_coords(pts, origin, a, b)
             ij_int = np.rint(ij).astype(int)
             err = np.linalg.norm(ij - ij_int, axis=1)
             ok = err < tol
-            if ok.sum() < min_stickers:
-                continue
             idx = np.flatnonzero(ok)
-            misfit = _shape_fit([stickers[q] for q in idx], a, b)
-            ok[idx[misfit > max_shape_misfit]] = False
-            if ok.sum() < min_stickers:
-                continue
-            i0, j0, win = _best_window(ij_int[ok])
-            inside = np.zeros(n, bool)
-            inside[np.flatnonzero(ok)[win]] = True
-            cells = {tuple(c) for c in ij_int[inside]}
-            score = len(cells) - 0.5 * err[inside].mean() - 0.3 * cos
-            if score > best_score:
-                best_score = score
-                best = (pts[k], a, b, i0, j0, inside, ij_int)
+            if len(idx):
+                misfit = _shape_fit([stickers[q] for q in idx], a, b)
+                ok[idx[misfit > max_shape_misfit]] = False
+        else:
+            ij_int = np.zeros((0, 2), int)
+            err = np.zeros(0)
+            ok = np.zeros(0, bool)
+        if len(J):
+            jj = _lattice_coords(J, origin, a, b) - 0.5
+            jj_int = np.rint(jj).astype(int)
+            jok = np.linalg.norm(jj - jj_int, axis=1) < tol
+        else:
+            jj_int = np.zeros((0, 2), int)
+            jok = np.zeros(0, bool)
+        if ok.sum() + jok.sum() < min_evidence:
+            continue
+        score, i0, j0, ins, jin = _window_counts(ij_int, ok, jj_int, jok)
+        if score < min_evidence or ins.sum() < MIN_STICKERS_PER_FACE:
+            continue
+        score = score - (0.5 * err[ins].mean() if ins.any() else 0) - 0.3 * cos
+        if score > best_score:
+            best_score = score
+            best = (origin, a, b, i0, j0, ins, jin, ij_int, jj_int)
 
-    if best is None or best_score < min_stickers - 0.5:
+    if best is None:
         return None
-    origin, a, b, i0, j0, inside, ij_int = best
+    origin, a, b, i0, j0, ins, jin, ij_int, jj_int = best
 
-    # Least-squares refine: p = o + i*a + j*b over the inliers.
-    ij_rel = ij_int[inside] - [i0, j0]
-    A = np.column_stack([np.ones(len(ij_rel)), ij_rel[:, 0], ij_rel[:, 1]])
-    coef, *_ = np.linalg.lstsq(A, pts[inside], rcond=None)
-    origin, a, b = coef[0], coef[1], coef[2]
+    # Least-squares refine over stickers (integer cells) and junctions
+    # (half-integer points): p = o + i*a + j*b.
+    coords = [ij_int[ins] - [i0, j0], jj_int[jin] - [i0, j0] + 0.5]
+    targets = [pts[ins], J[jin]]
+    C = np.vstack(coords).astype(float)
+    P = np.vstack(targets)
+    if len(C) >= 3 and np.linalg.matrix_rank(np.column_stack([np.ones(len(C)), C])) == 3:
+        A = np.column_stack([np.ones(len(C)), C[:, 0], C[:, 1]])
+        coef, *_ = np.linalg.lstsq(A, P, rcond=None)
+        origin, a, b = coef[0], coef[1], coef[2]
+    else:
+        origin = origin + i0 * a + j0 * b
+    ij_rel = (ij_int[ins] - [i0, j0]).reshape(-1, 2)
 
     # Re-express the lattice so a points image-right and b image-down, and
     # move the origin to the new top-left cell of the 3x3 window.
     window = np.array([(i, j) for i in range(3) for j in range(3)])
     both = np.vstack([ij_rel, window])
     origin_c, a_c, b_c, both_c = _canonicalise(origin, a, b, both)
+    if _cross(a_c, b_c) < 0:
+        # A steeply tilted face can leave (a, b) with the opposite handedness
+        # to the image axes, which would read the face mirrored. Flip b: the
+        # reading is then only rotated, which the tracker handles.
+        b_c = -b_c
+        both_c = both_c * [1, -1]
     off = both_c[len(ij_rel):].min(axis=0)
     origin_c = origin_c + off[0] * a_c + off[1] * b_c
     ij_c = both_c[: len(ij_rel)] - off
@@ -197,13 +288,14 @@ def fit_face(
     detected = np.zeros((3, 3), bool)
     kept = []
     cells = []
-    for s, (i, j) in zip([s for s, m in zip(stickers, inside) if m], ij_c):
+    for s, (i, j) in zip([s for s, m in zip(stickers, ins) if m], ij_c):
         if 0 <= i < 3 and 0 <= j < 3:
             detected[j, i] = True
             kept.append(s)
             cells.append((j, i))
+    n_j = len({tuple(c) for c in jj_int[jin]})
     _drop_odd_line(detected, kept, cells, a_c, b_c)
-    return FaceGrid(origin_c, a_c, b_c, detected, kept)
+    return FaceGrid(origin_c, a_c, b_c, detected, kept, n_j)
 
 
 def _drop_odd_line(detected, kept, cells, a, b, max_step: float = ODD_LINE_STEP) -> None:
@@ -232,18 +324,21 @@ def _drop_odd_line(detected, kept, cells, a, b, max_step: float = ODD_LINE_STEP)
                     detected[r, c] = False
 
 
-def fit_faces(stickers: list[Sticker], max_faces: int = 3, **kw) -> list[FaceGrid]:
+def fit_faces(stickers: list[Sticker], max_faces: int = 3,
+              junctions: np.ndarray | None = None, **kw) -> list[FaceGrid]:
     """Fit up to max_faces non-overlapping faces, best first."""
     faces = []
     remaining = list(stickers)
+    J = np.zeros((0, 2)) if junctions is None else np.asarray(junctions, float).reshape(-1, 2)
     for _ in range(max_faces):
-        f = fit_face(remaining, **kw)
+        f = fit_face(remaining, J, **kw)
         if f is None:
             break
         faces.append(f)
         used = {id(s) for s in f.stickers}
-        # Also drop stickers lying inside this face's footprint.
+        # Also drop stickers and junctions lying inside this face's footprint.
         remaining = [s for s in remaining if id(s) not in used and not _inside(f, s.center)]
+        J = np.array([p for p in J if not _inside(f, p)]).reshape(-1, 2)
     return faces
 
 

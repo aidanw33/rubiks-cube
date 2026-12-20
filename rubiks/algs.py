@@ -32,6 +32,10 @@ BASE_ALGS: dict[str, str] = {
     # Beginner layer-by-layer
     "beginner F2L edge": "U R U' R' U' F' U F",
     "D corner twist": "R' D' R D",
+    "D corner twist x2": "R' D' R D R' D' R D",
+    "D corner twist x4": "R' D' R D R' D' R D R' D' R D R' D' R D",
+    "sexy x2": "R U R' U' R U R' U'",
+    "sexy x3": "R U R' U' R U R' U' R U R' U'",
     "beginner corner perm": "U R U' L' U R' U' L",
     # Edge orientation / OLL
     "OLL line": "F R U R' U' F'",
