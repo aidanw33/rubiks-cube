@@ -92,30 +92,68 @@ def _best_window(ij_int: np.ndarray) -> tuple[int, int, np.ndarray]:
     return best
 
 
+# Max jump in mean shape misfit between one row/column and the others.
+ODD_LINE_STEP = 0.33
+# A sticker fills about this fraction of its cell's side (the rest is gap).
+STICKER_FILL = 0.85
+# Second moments of a filled square of side 1 are 1/12 on each axis.
+_UNIT_VAR = STICKER_FILL**2 / 12
+
+
+def _mahalanobis(d: np.ndarray, cov: np.ndarray) -> np.ndarray:
+    inv = np.linalg.inv(cov)
+    return np.sqrt(np.einsum("ni,ij,nj->n", d, inv, d))
+
+
+def _shape_fit(stickers: list[Sticker], a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """How well each sticker's shape matches a cell of lattice (a, b).
+
+    Mapped into lattice coordinates, a sticker of this face is a square of
+    side STICKER_FILL, so its second moments become _UNIT_VAR * I. Returns
+    the worst eigenvalue ratio to that (1 is perfect, larger is worse).
+    """
+    A_inv = np.linalg.inv(np.column_stack([a, b]))
+    out = np.empty(len(stickers))
+    for k, s in enumerate(stickers):
+        c = A_inv @ s.cov @ A_inv.T / _UNIT_VAR
+        ev = np.linalg.eigvalsh(c)
+        out[k] = max(ev[1], 1 / max(ev[0], 1e-9))
+    return out
+
+
 def fit_face(
     stickers: list[Sticker],
     tol: float = 0.22,
     min_stickers: int = 4,
+    max_shape_misfit: float = 1.9,
 ) -> FaceGrid | None:
-    """Fit the single best 3x3 face to the given stickers."""
+    """Fit the single best 3x3 face to the given stickers.
+
+    Lattice hypotheses come from a sticker and two of its neighbours. A
+    neighbour is found by Mahalanobis distance under the sticker's own shape,
+    so it works for faces seen at an angle. A sticker only counts for a
+    lattice if its shape matches the lattice's cell shape, which keeps a grid
+    from straddling two faces of the cube.
+    """
     if len(stickers) < min_stickers:
         return None
     pts = np.array([s.center for s in stickers])
-    sizes = np.array([s.size for s in stickers])
     n = len(stickers)
 
     best = None
     best_score = 0.0
     for k in range(n):
         d = pts - pts[k]
-        dist = np.linalg.norm(d, axis=1)
-        nb = [j for j in range(n) if j != k and 0.9 * sizes[k] < dist[j] < 1.55 * sizes[k]
-              and 0.6 < sizes[j] / sizes[k] < 1.6]
+        maha = _mahalanobis(d, stickers[k].cov)
+        nb = [j for j in range(n) if j != k and 3.2 < maha[j] < 5.0]
         for j1, j2 in combinations(nb, 2):
             a, b = d[j1], d[j2]
+            cross = abs(_cross(a, b))
+            if cross < 1e-6:
+                continue
             cos = abs(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
             ratio = np.linalg.norm(a) / np.linalg.norm(b)
-            if cos > 0.55 or not (0.55 < ratio < 1.8):
+            if cos > 0.85 or not (0.3 < ratio < 3.3):
                 continue
             ij = _lattice_coords(pts, pts[k], a, b)
             ij_int = np.rint(ij).astype(int)
@@ -123,18 +161,16 @@ def fit_face(
             ok = err < tol
             if ok.sum() < min_stickers:
                 continue
-            cell = np.sqrt(abs(_cross(a, b)))
-            ok &= (sizes > 0.5 * cell) & (sizes < 1.25 * cell)
+            idx = np.flatnonzero(ok)
+            misfit = _shape_fit([stickers[q] for q in idx], a, b)
+            ok[idx[misfit > max_shape_misfit]] = False
             if ok.sum() < min_stickers:
                 continue
             i0, j0, win = _best_window(ij_int[ok])
             inside = np.zeros(n, bool)
             inside[np.flatnonzero(ok)[win]] = True
-            # Distinct cells only.
             cells = {tuple(c) for c in ij_int[inside]}
-            # Prefer square, unskewed lattices; a diagonal lattice can explain
-            # a checkerboard of stickers almost as well as the true one.
-            score = len(cells) - 0.5 * err[inside].mean() - 1.5 * cos - 0.5 * abs(np.log(ratio))
+            score = len(cells) - 0.5 * err[inside].mean() - 0.3 * cos
             if score > best_score:
                 best_score = score
                 best = (pts[k], a, b, i0, j0, inside, ij_int)
@@ -160,11 +196,40 @@ def fit_face(
 
     detected = np.zeros((3, 3), bool)
     kept = []
+    cells = []
     for s, (i, j) in zip([s for s, m in zip(stickers, inside) if m], ij_c):
         if 0 <= i < 3 and 0 <= j < 3:
             detected[j, i] = True
             kept.append(s)
+            cells.append((j, i))
+    _drop_odd_line(detected, kept, cells, a_c, b_c)
     return FaceGrid(origin_c, a_c, b_c, detected, kept)
+
+
+def _drop_odd_line(detected, kept, cells, a, b, max_step: float = ODD_LINE_STEP) -> None:
+    """Un-detect a row or column whose stickers are shaped unlike the rest.
+
+    When the camera looks at the edge between two faces, a grid can take two
+    rows from one face and one from the other with even spacing. The odd row
+    is foreshortened differently, which shows as a jump in shape misfit.
+    Perspective alone changes the shape gradually across a face.
+    """
+    if len(kept) < 5:
+        return
+    mis = _shape_fit(kept, a, b)
+    for axis in (0, 1):
+        means = {}
+        for (r, c), m in zip(cells, mis):
+            means.setdefault((r, c)[axis], []).append(m)
+        if len(means) < 2:
+            continue
+        avg = {k: float(np.mean(v)) for k, v in means.items()}
+        worst = max(avg, key=avg.get)
+        rest = [v for k, v in avg.items() if k != worst]
+        if avg[worst] - max(rest) > max_step:
+            for (r, c) in cells:
+                if (r, c)[axis] == worst:
+                    detected[r, c] = False
 
 
 def fit_faces(stickers: list[Sticker], max_faces: int = 3, **kw) -> list[FaceGrid]:

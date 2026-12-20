@@ -38,18 +38,22 @@ def bgr_to_lab(bgr: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(px, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(float)
 
 
-def sample_face(image: np.ndarray, face: FaceGrid, frac: float = 0.25) -> np.ndarray:
-    """Median BGR color of a small patch at each cell centre, shape (3, 3, 3)."""
+def sample_face(image: np.ndarray, face: FaceGrid, frac: float = 0.22) -> np.ndarray:
+    """Median BGR color of a small patch at each cell centre, shape (3, 3, 3).
+
+    The patch follows the face's lattice, so it stays inside the sticker
+    when the face is seen at an angle.
+    """
     h, w = image.shape[:2]
-    r = max(2, int(frac * face.cell_size))
+    offs = np.linspace(-frac, frac, 5)
+    uv = np.array([(u, v) for u in offs for v in offs])
     out = np.zeros((3, 3, 3))
     for row in range(3):
         for col in range(3):
-            x, y = face.cell_center(row, col).astype(int)
-            x0, x1 = np.clip([x - r, x + r + 1], 0, w)
-            y0, y1 = np.clip([y - r, y + r + 1], 0, h)
-            patch = image[y0:y1, x0:x1].reshape(-1, 3)
-            out[row, col] = np.median(patch, axis=0) if len(patch) else 0
+            pts = face.cell_center(row, col) + uv[:, :1] * face.a + uv[:, 1:] * face.b
+            x = np.clip(np.rint(pts[:, 0]).astype(int), 0, w - 1)
+            y = np.clip(np.rint(pts[:, 1]).astype(int), 0, h - 1)
+            out[row, col] = np.median(image[y, x].reshape(-1, 3), axis=0)
     return out
 
 
