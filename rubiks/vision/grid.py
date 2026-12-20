@@ -102,6 +102,9 @@ def _best_window(ij_int: np.ndarray) -> tuple[int, int, np.ndarray]:
 # Every face needs at least this many detected stickers (junctions alone
 # also fire on wood grain and knuckles).
 MIN_STICKERS_PER_FACE = 2
+# ...unless all four inner junctions of the window are found: same-colored
+# neighbours on a stickerless cube often merge into one blob, so a face that
+# is nearly solved can show its four inner "stars" and few separate stickers.
 # Largest plausible sticker pitch in pixels at 1280x720.
 MAX_CELL_PX = 80.0
 # Max jump in mean shape misfit between one row/column and the others.
@@ -245,7 +248,8 @@ def fit_face(
         if ok.sum() + jok.sum() < min_evidence:
             continue
         score, i0, j0, ins, jin = _window_counts(ij_int, ok, jj_int, jok)
-        if score < min_evidence or ins.sum() < MIN_STICKERS_PER_FACE:
+        full_star = len({tuple(c) for c in jj_int[jin]}) == 4
+        if score < min_evidence or ins.sum() < (0 if full_star else MIN_STICKERS_PER_FACE):
             continue
         score = score - (0.5 * err[ins].mean() if ins.any() else 0) - 0.3 * cos
         if score > best_score:

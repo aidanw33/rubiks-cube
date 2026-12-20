@@ -215,32 +215,37 @@ def detect_stickers(
 # Black-hat kernel and threshold for the dark "star" where four rounded
 # stickers meet (an inner corner of a face).
 JUNCTION_KERNEL = 15
-JUNCTION_THRESHOLD = 25
+JUNCTION_THRESHOLD = 35
+JUNCTION_SPACING = 13  # minimum distance between two junctions, pixels
 MAX_JUNCTIONS = 40
 
 
 def detect_junctions(image: np.ndarray) -> np.ndarray:
-    """(M, 2) image points where four stickers' rounded corners meet."""
+    """(M, 2) image points where four stickers' rounded corners meet.
+
+    Junctions are local maxima of a black-hat filter: the dark "star" where
+    four rounded tiles meet is the widest, darkest point of the groove
+    network, so it stands out even when the grooves around it connect."""
     L = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[:, :, 0]
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (JUNCTION_KERNEL, JUNCTION_KERNEL))
-    bh = cv2.morphologyEx(L, cv2.MORPH_BLACKHAT, k)
-    n, _, stats, cents = cv2.connectedComponentsWithStats((bh > JUNCTION_THRESHOLD).astype(np.uint8))
-    keep = [i for i in range(1, n) if 4 <= stats[i, 4] <= 200
-            and max(stats[i, 2], stats[i, 3]) <= 25]
-    if not keep:
+    bh = cv2.GaussianBlur(cv2.morphologyEx(L, cv2.MORPH_BLACKHAT, k), (5, 5), 0)
+    nms = np.ones((JUNCTION_SPACING, JUNCTION_SPACING), np.uint8)
+    ys, xs = np.nonzero((bh == cv2.dilate(bh, nms)) & (bh > JUNCTION_THRESHOLD))
+    if not len(xs):
         return np.zeros((0, 2))
     # A real junction is surrounded by stickers: saturated colors or bright
-    # white. Wood grain and finger creases are neither.
+    # white. Finger creases are neither, and wood is a saturated orange-brown
+    # much darker than the cube's orange, which is at full brightness.
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     h, w = L.shape
     r = 10
     out = []
-    for i in keep:
-        x, y = cents[i].astype(int)
+    for x, y in zip(xs, ys):
         patch = hsv[max(0, y - r):min(h, y + r + 1), max(0, x - r):min(w, x + r + 1)]
-        sat, val = patch[:, :, 1].ravel(), patch[:, :, 2].ravel()
-        vivid = ((sat > 110) & (val > 90)) | ((sat < 60) & (val > 185))
+        hue, sat, val = patch[:, :, 0].ravel(), patch[:, :, 1].ravel(), patch[:, :, 2].ravel()
+        woody = (hue >= 8) & (hue <= 24) & (val < 215)
+        vivid = ((sat > 110) & (val > 90) & ~woody) | ((sat < 60) & (val > 185))
         if vivid.mean() > 0.5:
-            out.append((int(bh[y, x]), cents[i]))
+            out.append((int(bh[y, x]), (float(x), float(y))))
     out.sort(key=lambda t: -t[0])
     return np.array([c for _, c in out[:MAX_JUNCTIONS]]).reshape(-1, 2)

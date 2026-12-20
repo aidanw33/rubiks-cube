@@ -70,7 +70,8 @@ def frame_faces(rec: list[dict], model: ColorModel, min_conf: float = 0.25,
     for f in rec:
         det = f["detected"]
         certain = f.get("certain", _full_span(det))
-        if det.sum() < min_detected or not certain:
+        # A window pinned by all four inner junctions needs no stickers.
+        if (det.sum() < min_detected and f.get("nj", 0) < 4) or not certain:
             continue
         letters, conf = model.classify(f["bgr"])
         if conf[1, 1] < min_conf:
