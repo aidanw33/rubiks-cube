@@ -660,7 +660,7 @@ def _macro_names() -> dict[tuple[str, ...], str]:
 
 def beam_search(
     segments,
-    known_state: str,
+    known_state: str | list[tuple[str, float]],
     forward: bool,
     beam: int = 30,
     max_misreads_per_face: int = 2,
@@ -682,18 +682,23 @@ def beam_search(
     segment it tries the candidate step classes cheapest first, keeps the
     best ``beam`` hypotheses, and may call any face reading garbage (see GARBAGE_NATS).
 
+    known_state may also be a list of (state, cost) pairs: several possible
+    cubes to start from, each with a prior cost (all must share centres).
+
     Returns the beam after every processed segment, in processing order, so
     forward and backward runs can be matched segment by segment. Each
     hypothesis's ``steps`` are always in forward time order.
     """
-    face_of = _scheme_faces({f: known_state[FACES.index(f) * 9 + 4] for f in FACES})
+    starts = [(known_state, 0.0)] if isinstance(known_state, str) else list(known_state)
+    centre_of = starts[0][0]
+    face_of = _scheme_faces({f: centre_of[FACES.index(f) * 9 + 4] for f in FACES})
     classes = step_classes(use_macros, macro_pairs=macro_pairs)
     names = _macro_names()
     first = 0 if first is None else first
     last = len(segments) - 1 if last is None else last
     order = range(first, last + 1) if forward else range(last, first - 1, -1)
     t0 = segments[first].t0 if forward else segments[last].t1
-    hyps = [SegHypothesis(state_to_ints(known_state), [], t_ref=t0)]
+    hyps = [SegHypothesis(state_to_ints(st), [], cost=float(c), t_ref=t0) for st, c in starts]
     history: list[list[SegHypothesis]] = []
     for si in order:
         seg = segments[si]
