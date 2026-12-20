@@ -1,0 +1,145 @@
+{
+  "format": "rubiks-solve",
+  "version": 1,
+  "source": {
+    "video": "example.mov",
+    "fps": 30
+  },
+  "start_state": "BBGOWWBRYOBRBRYROOOYGGGRBRBWGWWYWYBGYYYWOORGOWORGBRWYG",
+  "end_state": "YYYYYYYYYRRRRRRRRRBBBBBBBBBWWWWWWWWWOOOOOOOOOGGGGGGGGG",
+  "moves": [
+    {
+      "move": "x2",
+      "t": 0.6,
+      "frame": 18,
+      "source": "example"
+    },
+    {
+      "move": "R",
+      "t": 1.5,
+      "frame": 45,
+      "source": "example"
+    },
+    {
+      "move": "B2",
+      "t": 1.86,
+      "frame": 56,
+      "source": "example"
+    },
+    {
+      "move": "U'",
+      "t": 2.35,
+      "frame": 71,
+      "source": "example"
+    },
+    {
+      "move": "L",
+      "t": 2.77,
+      "frame": 83,
+      "source": "example"
+    },
+    {
+      "move": "D",
+      "t": 3.29,
+      "frame": 99,
+      "source": "example"
+    },
+    {
+      "move": "B",
+      "t": 3.82,
+      "frame": 115,
+      "source": "example"
+    },
+    {
+      "move": "R'",
+      "t": 4.1,
+      "frame": 123,
+      "source": "example"
+    },
+    {
+      "move": "U2",
+      "t": 4.36,
+      "frame": 131,
+      "source": "example"
+    },
+    {
+      "move": "F",
+      "t": 4.98,
+      "frame": 150,
+      "source": "example"
+    },
+    {
+      "move": "L",
+      "t": 5.35,
+      "frame": 161,
+      "source": "example"
+    },
+    {
+      "move": "D",
+      "t": 5.71,
+      "frame": 171,
+      "source": "example"
+    },
+    {
+      "move": "B2",
+      "t": 6.4,
+      "frame": 192,
+      "source": "example"
+    },
+    {
+      "move": "U2",
+      "t": 6.87,
+      "frame": 206,
+      "source": "example"
+    },
+    {
+      "move": "R2",
+      "t": 7.49,
+      "frame": 225,
+      "source": "example"
+    },
+    {
+      "move": "D",
+      "t": 7.96,
+      "frame": 239,
+      "source": "example"
+    },
+    {
+      "move": "F2",
+      "t": 8.49,
+      "frame": 255,
+      "source": "example"
+    },
+    {
+      "move": "L2",
+      "t": 8.81,
+      "frame": 264,
+      "source": "example"
+    },
+    {
+      "move": "U",
+      "t": 9.35,
+      "frame": 280,
+      "source": "example"
+    },
+    {
+      "move": "B2",
+      "t": 9.99,
+      "frame": 300,
+      "source": "example"
+    }
+  ],
+  "phases": [
+    {
+      "name": "inspection",
+      "start_move": 0,
+      "end_move": 0
+    },
+    {
+      "name": "solve",
+      "start_move": 1,
+      "end_move": 19
+    }
+  ],
+  "notes": "Example file: scramble F2 D' L2 B2 U' R2 D2 F2 U' L' B' D2 R F' U' L' D F2 R', solved by a computer solver after an x2 regrip."
+}
