@@ -86,6 +86,7 @@ footer {
   border-top: 1px solid var(--line); font-size: 14px;
 }
 footer button { width: 42px; padding: 6px 0; font-size: 16px; }
+#view-btn { width: auto; padding: 6px 12px; font-size: 14px; white-space: nowrap; }
 #scrubber { flex: 1; accent-color: var(--accent); }
 #position { min-width: 72px; text-align: right; font-variant-numeric: tabular-nums; }
 footer label { display: flex; align-items: center; gap: 6px; white-space: nowrap; }

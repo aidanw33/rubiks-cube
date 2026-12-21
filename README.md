@@ -2,7 +2,7 @@
 
 Track the movements of a Rubik's cube as it is solved: turn a video of a
 solve into a **solve file** (starting state + timed move list) for later
-algorithm analysis. Everything runs locally with OpenCV and NumPy.
+algorithm analysis. Everything runs locally with OpenCV, NumPy and Numba.
 
 ## Quick start: video to replay
 
@@ -24,42 +24,30 @@ What the video needs:
 
 - **Show all six faces before the first turn** (inspection). The scramble
   is read from those views; without them the command stops with an error.
-- **End on the solved cube**, held still for a second or two. That gives a
-  known state to track backward from.
-- Good light, the cube filling a good part of the frame, and as little
-  table or background with cube-like colors as possible.
+- **End on the solved cube** if you can. It isn't used to work out the moves;
+  it is a check that they were right.
+- Good light, and the cube filling a good part of the frame.
+- The camera facing you. If it looks over your shoulder instead, add
+  `--camera-behind` so the moves are named from your side of the cube.
 
-Run time on a laptop is roughly a few minutes to read the frames and
-10–30 minutes to track, depending on the solve's length. The first run
-also builds about 70 MB of tables for the two-phase solver (kept in
-`~/.cache/rubiks`), which takes a while once. Running the same video again
+Run time on a laptop is roughly 1–2 minutes to read the scramble plus about
+5 minutes of tracking per minute of video. Running the same video again
 reuses the cached frame readings.
 
-How it works: the vision pass reads faces in every frame; steady runs of
-readings become segments. A beam search follows the turns forward from the
-scramble. If the video ends solved, the tool also finds the moment the
-first two layers are done (scoring all 62,208 last-layer cases against the
-readings), tracks the last layer from there with known algorithms (beginner
-corner swaps and twists, or CFOP OLL/PLL), and tracks the first two layers
-backward from that moment. Where the two tracks meet, the solve is fully
-tracked. Where neither could follow the cube, a short computed path joins
-them; those moves have confidence 0 and their phase is named
-"not tracked (bridge)", so the replay shows exactly which part is real.
+How it works: a sparse vision pass reads the scramble, the cube's size and
+its colors from clear frames. Then the tracker follows the cube through every
+frame in 3D. It keeps a set of explanations, each one a cube state, where the
+cube is and how it is held, and which layer is turning and how far. For the
+next frame it draws where every sticker would be under each explanation and
+scores that against the pixels (`rubiks/fit.py`, `rubiks/follow.py`). A state
+can only change by a legal layer turn, so every move follows from the one
+before it. Turning the whole cube is seen directly as a change in how it is
+held, and is written as an x, y or z move (`rubiks/handheld.py`).
 
-## Pipeline
-
-1. **Detect stickers** in each frame (`rubiks/vision/stickers.py`).
-2. **Fit 3x3 face grids** to the stickers, filling in hidden cells
-   (`rubiks/vision/grid.py`).
-3. **Classify colors** with a model calibrated per video
-   (`rubiks/vision/colors.py`).
-4. **Infer moves** between clear readings by searching with the cube
-   simulator, including x/y/z regrips (`rubiks/infer.py`).
-5. *(next)* Track which image face is which cube face over time, and add
-   motion cues for fast turns.
-
-The starting state is reconstructed by playing the inverse moves back from
-the end state, with visible stickers used as checks.
+Nothing is computed to fill a gap. If the cube is lost, the solve file stops
+there and says so in its notes. `rubiks/continuity.py` then checks the result:
+the moves replay exactly from start to end, no two moves overlap, and none is
+faster than a hand could make it.
 
 ## Layout
 
@@ -70,12 +58,14 @@ the end state, with visible stickers used as checks.
 | `rubiks/infer.py` | Simulator search for the moves that explain an observation |
 | `rubiks/vision/` | Sticker detection, grid fitting, color calibration, video reader |
 | `rubiks/__main__.py` | `python -m rubiks VIDEO`: the whole pipeline, video to solve file and replay |
-| `rubiks/reconstruct.py` | Orchestration: scramble, tracks, joining, solve-file assembly |
-| `rubiks/frames.py` | Parallel, cached vision pass over every frame |
-| `rubiks/track.py` | Beam search over turns between segments of steady readings |
-| `rubiks/lastlayer.py` | Finds when the first two layers are done and the last-layer case |
-| `rubiks/vocab.py` | Tracking with a fixed vocabulary of algorithms |
-| `rubiks/bridge.py` | Two-phase solver path between two states (for untracked gaps) |
+| `rubiks/reconstruct.py` | Orchestration: scramble, tracking, solve-file assembly |
+| `rubiks/frames.py` | Parallel, cached vision pass |
+| `rubiks/track.py` | Steady runs of face readings, used to read the scramble |
+| `rubiks/camera.py` | Camera focal length, cube size and first pose from clear faces |
+| `rubiks/fit.py` | Scores a 3D cube against a frame's pixels and refines its pose |
+| `rubiks/follow.py` | Follows the cube through every frame: pose, turning layer and state |
+| `rubiks/handheld.py` | Turns the track into moves as held, with x/y/z rotations |
+| `rubiks/continuity.py` | Checks that the moves are continuous and physically possible |
 | `scripts/read_video.py` | Run the reader on a video and write debug output |
 | `viewer/` | 3D replay viewer for solve files (open `viewer/index.html`) |
 | `scripts/build_viewer.py` | Bundle the viewer and one solve file into a single shareable HTML |
@@ -115,7 +105,7 @@ print(c.net())
   "source": {"video": "solve.mov", "fps": 30},
   "start_state": "WWWWWWWWW...",
   "end_state": "...",
-  "moves": [{"move": "R", "t": 1.23, "frame": 37, "confidence": 0.9, "source": "vision"}],
+  "moves": [{"move": "R", "t": 1.23, "frame": 37, "duration": 0.2, "confidence": 0.9, "source": "vision"}],
   "phases": [{"name": "cross", "start_move": 0, "end_move": 7}],
   "notes": ""
 }
@@ -134,8 +124,10 @@ drag a `.json` solve file onto the page to load your own.
   included. Drag to look around, scroll to zoom, double-click to reset.
 * Play/pause, step forward and back, scrub, or click any move in the list
   to jump there. Keys: Space, Left/Right arrows, Home/End.
-* **Recorded timing** replays with the gaps from each move's `t`, so pauses
-  and fast bursts look like the real solve.
+* **Recorded timing** replays with each move's own time and duration, so
+  pauses and fast bursts look like the real solve.
+* The view button switches between the solver's side and the side the camera
+  filmed, to compare the replay with the video.
 * The side panel groups moves by phase, underlines moves with confidence
   below 50%, and shows all six faces as an unfolded net.
 * It warns if replaying the moves from `start_state` does not give
