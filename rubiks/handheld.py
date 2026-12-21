@@ -13,6 +13,7 @@ from .cube import FACES, _BASE, _NORMAL, _rotation_matrix, format_move, move_per
 from .follow import Hyp
 
 _OPPOSITE = {"U": "D", "D": "U", "L": "R", "R": "L", "F": "B", "B": "F"}
+TOO_BRIEF = 8  # frames in which nobody turns a layer and turns it back
 SAME_REGRIP = 20  # frames between rotations that count as one movement
 ALIGNED = 0.25  # radians: a layer this close to square is not mid-turn
 
@@ -46,7 +47,9 @@ def turns(track: list[Hyp], max_pause: int = 2) -> list[Event]:
                     groups.pop()
                 continue
         groups.append([k, s, i, i])
-    groups = _drop_unseen_pairs([g for g in groups if g[1] % 4], unseen)
+    evidence = np.array([h.evidence for h in track])
+    faint = set(np.flatnonzero(evidence < 0.5 * np.median(evidence)))
+    groups = _drop_unseen_pairs([g for g in groups if g[1] % 4], unseen, faint)
     out = []
     for n, (k, q, a, b) in enumerate(groups):
         lo = groups[n - 1][3] if n else 0
@@ -68,13 +71,18 @@ def turns(track: list[Hyp], max_pause: int = 2) -> list[Event]:
     return out
 
 
-def _drop_unseen_pairs(groups: list[list], unseen: set[int]) -> list[list]:
+def _drop_unseen_pairs(groups: list[list], unseen: set[int], faint: set[int] = frozenset()) -> list[list]:
     """Turns out of the camera's sight are inferred from their result. A pair
     of the same layer that comes to nothing has no result, so it goes: the
     second was only ever the correction of the first. An unseen pair that adds
-    up to a single turn becomes that turn."""
+    up to a single turn becomes that turn. A pair that comes to nothing while
+    the picture hardly backs the track (``faint``), or faster than a hand could
+    turn a layer there and back, goes too."""
     def guessed(g):
         return any(i in unseen for i in range(g[2], g[3] + 1))
+
+    def doubtful(g):
+        return guessed(g) or sum(i in faint for i in range(g[2] - 3, g[3] + 4)) > 3
 
     i = 0
     while i < len(groups):
@@ -84,7 +92,7 @@ def _drop_unseen_pairs(groups: list[list], unseen: set[int]) -> list[list]:
         if j < len(groups) and groups[j][0] == groups[i][0]:
             net = groups[i][1] + groups[j][1]
             sure = 2 - guessed(groups[i]) - guessed(groups[j])
-            if net % 4 == 0 and sure < 2:
+            if net % 4 == 0 and (groups[j][2] - groups[i][3] <= TOO_BRIEF or doubtful(groups[i]) or doubtful(groups[j])):
                 del groups[j], groups[i]
                 i = max(0, i - 2)
                 continue
@@ -164,7 +172,7 @@ def rotation_moves(a: np.ndarray, b: np.ndarray) -> list[str]:
     return _WORDS[(b @ a.T).astype(int).tobytes()]
 
 
-def holding(R: np.ndarray, base: np.ndarray, switch: float = 25.0, rounds: int = 4) -> np.ndarray:
+def holding(R: np.ndarray, base: np.ndarray, switch: float = 70.0, rounds: int = 4) -> np.ndarray:
     """Index into ORIENTATIONS per frame. The solver's usual tilt towards the
     camera is learned from the video; small wobbles don't count as rotations."""
     H = base.copy()

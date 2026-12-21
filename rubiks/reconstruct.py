@@ -76,7 +76,8 @@ def build_solve(track: list[Hyp], fps: float, source: dict, solver_faces_camera:
     """Solve file from a track."""
     quality = match_quality(track, fps)
     cut = lost_at(quality, fps)
-    notes = ["Reconstructed automatically from video. Every turn was followed in the picture; "
+    notes = ["Reconstructed automatically from video. No move was computed to fill a gap; turns made "
+             "out of the camera's sight are known from their result and have lower confidence. "
              "x, y and z are whole-cube rotations."]
     end_seen = cut is None
     if cut is not None:

@@ -109,3 +109,15 @@ def test_continuity_catches_made_up_moves():
     bad = solve(ok)
     bad.end_state = Cube().state
     assert any("do not lead" in p for p in check_continuity(bad))
+
+
+def test_turns_that_undo_themselves_unseen_are_dropped():
+    from rubiks.cube import FACES
+    from rubiks.handheld import _drop_unseen_pairs
+
+    d, r = FACES.index("D"), FACES.index("R")
+    seen_slow = [[d, 1, 10, 10], [d, -1, 30, 30]]
+    assert _drop_unseen_pairs([list(g) for g in seen_slow], set()) == seen_slow
+    assert _drop_unseen_pairs([list(g) for g in seen_slow], {30}) == []
+    too_fast = [[r, 1, 5, 5], [d, 1, 10, 10], [d, -1, 14, 14]]
+    assert _drop_unseen_pairs(too_fast, set()) == [[r, 1, 5, 5]]
