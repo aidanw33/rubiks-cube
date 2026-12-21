@@ -40,37 +40,41 @@ def read_frame_record(image: np.ndarray) -> list[dict]:
 
 
 def _read_chunk(args) -> list[FrameRecord]:
-    path, start, stop, fps = args
+    path, frames, fps = args
+    cv2.setNumThreads(1)  # the pool already uses every core
     cap = cv2.VideoCapture(str(path))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+    at = frames[0]
+    cap.set(cv2.CAP_PROP_POS_FRAMES, at)
     out = []
-    for i in range(start, stop):
+    for i in frames:
+        while at < i and cap.grab():
+            at += 1
         ok, frame = cap.read()
         if not ok:
             break
+        at += 1
         out.append((i, i / fps, read_frame_record(frame)))
     cap.release()
     return out
 
 
-def read_frames(path: str | Path, workers: int = 4, chunk: int = 150,
+def read_frames(path: str | Path, frames=None, workers: int = 4, chunk: int = 40,
                 progress=None) -> tuple[list[FrameRecord], float]:
-    """Read every frame of a video in parallel. Returns (records, fps)."""
+    """Read frames of a video (all of them by default) in parallel.
+    Returns (records, fps)."""
     n, fps = video_info(path)
-    jobs = [(str(path), a, min(a + chunk, n), fps) for a in range(0, n, chunk)]
+    frames = list(range(n)) if frames is None else list(frames)
+    jobs = [(str(path), frames[a: a + chunk], fps) for a in range(0, len(frames), chunk)]
     records: list[FrameRecord] = []
-    if workers <= 1:
-        results = map(_read_chunk, jobs)
-    else:
-        pool = ProcessPoolExecutor(max_workers=workers)
-        results = pool.map(_read_chunk, jobs)
+    pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
+    results = pool.map(_read_chunk, jobs) if pool else map(_read_chunk, jobs)
     try:
         for k, part in enumerate(results):
             records += part
-            if progress:
-                progress(f"read frames {min((k + 1) * chunk, n)}/{n}")
+            if progress and (k % 5 == 4 or k == len(jobs) - 1):
+                progress(f"read frames {min((k + 1) * chunk, len(frames))}/{len(frames)}")
     finally:
-        if workers > 1:
+        if pool:
             pool.shutdown()
     records.sort(key=lambda r: r[0])
     return records, fps
@@ -83,10 +87,11 @@ def calibrate_colors(records: list[FrameRecord], min_detected: int = 6) -> Color
     return calibrate(np.vstack(samples)) if samples else ColorModel.default()
 
 
-def cached_frames(path: str | Path, cache: Path, workers: int = 4, progress=None):
+def cached_frames(path: str | Path, cache: Path, frames=None, workers: int = 4, progress=None):
     """read_frames, reusing ``cache`` when it was made from the same video."""
     p = Path(path)
-    key = (p.name, p.stat().st_size, int(p.stat().st_mtime))
+    key = (p.name, p.stat().st_size, int(p.stat().st_mtime),
+           None if frames is None else (len(frames), sum(frames)))
     if cache.exists():
         with open(cache, "rb") as fh:
             data = pickle.load(fh)
@@ -94,7 +99,7 @@ def cached_frames(path: str | Path, cache: Path, workers: int = 4, progress=None
             if progress:
                 progress("reusing cached frame readings")
             return data["records"], data["fps"]
-    records, fps = read_frames(path, workers=workers, progress=progress)
+    records, fps = read_frames(path, frames, workers=workers, progress=progress)
     cache.parent.mkdir(parents=True, exist_ok=True)
     with open(cache, "wb") as fh:
         pickle.dump({"key": key, "records": records, "fps": fps}, fh)

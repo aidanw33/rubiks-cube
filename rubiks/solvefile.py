@@ -24,7 +24,8 @@ ordinary entries in ``moves`` so the orientation is always recoverable.
 Only ``move`` is required in a move entry. ``t`` is seconds from the start
 of the video, ``frame`` the frame index, ``confidence`` a 0..1 score from the
 detector, and ``source`` says how the move was found (``vision``,
-``search``, ``manual``...).
+``search``, ``manual``...). ``duration`` is how long the turn takes, in
+seconds from ``t``.
 
 Either state can be left out when unknown, and filled in from the other by
 replaying the moves forwards or backwards (``fill_states``).
@@ -50,6 +51,7 @@ class Move:
     frame: int | None = None
     confidence: float | None = None
     source: str | None = None
+    duration: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}

@@ -154,6 +154,7 @@
 
   const view = { az: 0.62, el: 0.5, dist: 10.5 };
   const DEFAULT_VIEW = { ...view };
+  let filmed = false;
   function placeCamera() {
     const { az, el, dist } = view;
     camera.position.set(dist * Math.cos(el) * Math.sin(az), dist * Math.sin(el), dist * Math.cos(el) * Math.cos(az));
@@ -183,6 +184,7 @@
   canvas.addEventListener("pointercancel", endDrag);
   canvas.addEventListener("dblclick", () => {
     Object.assign(view, DEFAULT_VIEW);
+    if (filmed) view.az += Math.PI;
     placeCamera();
   });
   canvas.addEventListener("wheel", (e) => {
@@ -190,6 +192,15 @@
     view.dist = Math.max(6, Math.min(18, view.dist * Math.exp(e.deltaY * 0.001)));
     placeCamera();
   }, { passive: false });
+
+  // The solve file is in the solver's hands: F faces the solver. A camera
+  // facing the solver sees the cube from the other side.
+  $("view-btn").addEventListener("click", () => {
+    filmed = !filmed;
+    view.az += Math.PI;
+    $("view-btn").textContent = filmed ? "View: as filmed" : "View: as the solver";
+    placeCamera();
+  });
 
   function resize() {
     const w = canvas.clientWidth;
@@ -219,6 +230,8 @@
   function turnDuration(token, i) {
     let ms = (BASE_TURN_MS * (C.parseMove(token).turns === 2 ? 1.4 : 1)) / speed();
     if (playing && recordedTiming()) {
+      const own = solve.moves[i].duration;
+      if (typeof own === "number") ms = (own * 1000) / speed();
       const gap = recordedGap(i);
       if (gap !== null) ms = Math.min(ms, Math.max(60, gap * 0.85));
     }
@@ -298,11 +311,11 @@
       pivot.quaternion.setFromAxisAngle(anim.axis, anim.angle * eased);
       needsRender = true;
       if (p >= 1) {
+        const startedAt = anim.start;
         finishTurn();
         if (playing) {
           const gap = recordedTiming() ? recordedGap(index - 1) : null;
-          const turnMs = BASE_TURN_MS / speed();
-          nextAt = now + (gap === null ? 90 / speed() : Math.max(0, gap - Math.min(turnMs, gap * 0.85)));
+          nextAt = gap === null ? now + 90 / speed() : startedAt + gap;
         }
       }
     }

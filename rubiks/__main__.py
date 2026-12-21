@@ -28,8 +28,10 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, help="output folder (default: out/<video name>)")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
                     help="processes for reading frames (default: CPU count - 1)")
-    ap.add_argument("--beam", type=int, default=100,
-                    help="hypotheses kept by the tracker; lower is faster, higher follows the cube better")
+    ap.add_argument("--beam", type=int, default=90,
+                    help="explanations the tracker keeps in play; lower is faster, higher follows the cube better")
+    ap.add_argument("--camera-behind", action="store_true",
+                    help="the camera looks over the solver's shoulder instead of facing them")
     ap.add_argument("--no-open", action="store_true", help="don't open the replay in a browser")
     args = ap.parse_args(argv)
 
@@ -38,7 +40,8 @@ def main(argv=None) -> int:
         return 2
     out = args.out or Path("out") / args.video.stem
     try:
-        sf = reconstruct(args.video, out, workers=args.workers, beam=args.beam)
+        sf = reconstruct(args.video, out, workers=args.workers, beam=args.beam,
+                         solver_faces_camera=not args.camera_behind)
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
