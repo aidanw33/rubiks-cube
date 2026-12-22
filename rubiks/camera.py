@@ -60,13 +60,18 @@ def measure(video: Video, records, colors) -> Setup:
         raise RuntimeError("the cube was never seen clearly with two faces in view")
     w, h = video.size
     step = max(1, len(pairs) // 60)
-    trials = [max(w, h) * k for k in (0.7, 0.85, 1.0, 1.2, 1.4, 1.7)]
+    trials = [max(w, h) * k for k in (0.9, 0.6, 0.75, 1.2, 1.6, 2.2)]
 
     def error(f):
         es = [pose_from_faces(g, f, (w, h)) for _, g in pairs[::step]]
         return np.median([e[0] if e else 99.0 for e in es])
 
-    f = min(trials, key=error)
+    # Small faces hardly tell focal lengths apart, so a phone's usual one stands
+    # unless another is clearly better.
+    errors = {k: error(k) for k in trials}
+    f = min(trials, key=errors.get)
+    if errors[f] > 0.92 * errors[trials[0]]:
+        f = trials[0]
     solved = [(fr, g, pose_from_faces(g, f, (w, h))) for fr, g in pairs]
     solved = [s for s in solved if s[2]]
     depth = float(np.median([s[2][2][2] for s in solved]))

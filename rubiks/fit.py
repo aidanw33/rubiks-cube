@@ -309,6 +309,23 @@ def _smooth(hist: np.ndarray, sigma: float) -> np.ndarray:
     return h.ravel()
 
 
+# Light changes how a sticker looks more than the first samples show: a shiny
+# face tilted to a lamp washes out towards white, one turned away goes dark.
+_GLARE = ((0.15, 0.05), (0.3, 0.05), (0.45, 0.05), (0.6, 0.03))  # (share of white, weight)
+_SHADE = ((0.8, 0.04), (0.6, 0.04), (0.4, 0.03))  # (brightness, weight)
+
+
+def _in_other_light(hist: np.ndarray) -> np.ndarray:
+    """A color histogram with some of it moved to how it looks in glare and shade."""
+    at = np.flatnonzero(hist)
+    bgr = np.stack([at >> 10, (at >> 5) & 31, at & 31], axis=1) * 8.0 + 4
+    out = hist * (1 - sum(w for _, w in _GLARE + _SHADE))
+    for looks, change in ((_GLARE, lambda k: bgr + k * (255 - bgr)), (_SHADE, lambda k: bgr * k)):
+        for k, w in looks:
+            np.add.at(out, bin_index(change(k)), w * hist[at])
+    return out
+
+
 def _pixel_model(colors: np.ndarray, background: np.ndarray, covered: float = 0.25) -> PixelModel:
     """colors (6, 32768) and background (32768,): histograms that sum to 1."""
     def density(h, sigma):
@@ -316,7 +333,7 @@ def _pixel_model(colors: np.ndarray, background: np.ndarray, covered: float = 0.
         return (h + 1e-15) / (h.sum() + 32768e-15)
 
     flat = 1.0 / 32768
-    Pc = np.stack([0.98 * density(h, 1.0) + 0.02 * flat for h in colors])
+    Pc = np.stack([0.98 * density(h, 1.0) + 0.02 * flat for h in map(_in_other_light, colors)])
     Pb = 0.95 * density(background, 0.8) + 0.05 * flat
     avg = Pc.mean(axis=0)
     ref = 0.9 * Pb + 0.1 * avg
