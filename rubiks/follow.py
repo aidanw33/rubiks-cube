@@ -42,6 +42,10 @@ LEARN_FIRST = (60, 100, 150, 220)  # sooner at the start, when it knows least
 LEARN_STEP = 6  # one frame in this many is learned from
 SAME_HOLD = 1 + 2 * np.cos(0.6)  # trace of the rotation between two poses 0.6 rad apart
 SOLVED_FOR = 45  # frames of a solved cube after which the solve is over
+LOST = 10.0  # evidence below this for LOST_FOR frames: the cube is not where it is thought to be
+LOST_FOR = 4
+FIND_WITHIN = 45  # frames after such a stretch in which the cube may be picked up again
+FOUND = 12.0  # evidence it takes to believe it was picked up again unturned
 SETTLE = 0.35  # a layer this close to aligned may count as at rest
 _PERM = {(k, s): move_permutation(FACES[k] + ("" if s > 0 else "'")) for k in range(6) for s in (1, -1)}
 # Every completed turn: its quarter turns, its facelet permutation, and the
@@ -251,8 +255,12 @@ def follow(video: Video, setup, state, first: int, last: int | None = None, prog
     else:
         images = ((i, shrink(im)) for i, im in video.read(range(first, video.n if last is None else last + 1)))
     solved_for = 0
+    lost = _Lost()
     for count, (frame, small) in enumerate(images, 1):
+        if frame in setup.poses:
+            hyps = hyps + lost.found(hyps, setup.poses[frame], frame - way, way)
         hyps = step(hyps, pixels.evidence(small), frame, setup.f, setup.ref_area, beam=beam, prune=prune)
+        lost.saw(hyps)
         if learn and count % LEARN_STEP == 0:
             recent[frame] = small
         if learn and (count % LEARN_EVERY == 0 or count in LEARN_FIRST):
@@ -271,6 +279,39 @@ def follow(video: Video, setup, state, first: int, last: int | None = None, prog
             return []
     track = path(hyps[0])[1:]
     return in_reverse(track) if back else track
+
+
+class _Lost:
+    """Remembers the cube from before it went out of sight or jumped (a cut in
+    the video), so that it can be picked up again where a face reading shows
+    it, as it was."""
+
+    def __init__(self):
+        self.good: list[Hyp] = []
+        self.bad = 0  # frames in a row without a fit
+        self.since = FIND_WITHIN + 1  # frames since such a stretch
+
+    def saw(self, hyps: list[Hyp]) -> None:
+        self.bad = self.bad + 1 if hyps[0].evidence < LOST else 0
+        self.since = 0 if self.bad >= LOST_FOR else self.since + 1
+        if self.bad == 0 and self.since > FIND_WITHIN:
+            self.good = [h for h in hyps[:20] if abs(h.theta) < SETTLE]
+
+    def found(self, hyps: list[Hyp], pose, frame: int, way: int) -> list[Hyp]:
+        """Explanations up to ``frame`` in which nothing turned meanwhile."""
+        if self.since > FIND_WITHIN:
+            return []
+        out, seen = [], set()
+        for h in self.good:
+            if h.state.tobytes() in seen or len(out) == 3 or h.frame == frame:
+                continue
+            seen.add(h.state.tobytes())
+            cost = min(h.cost, hyps[0].cost) + FOUND + h.cost - self.good[0].cost
+            for f in range(h.frame + way, frame + way, way):
+                R, t = pose if f == frame else (h.R, h.t)
+                h = Hyp(h.state, R, t, frame=f, parent=h, cost=cost)
+            out.append(h)
+        return out
 
 
 def _is_solved(state: np.ndarray) -> bool:

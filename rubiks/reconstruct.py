@@ -30,7 +30,7 @@ from .follow import SAME_HOLD, SETTLE, Hyp, _is_solved, follow
 from .frames import cached_frames
 from .handheld import as_held, permutation, turns
 from .observe import build_segments
-from .refine import refine
+from .refine import drop_needless_turns, refine
 from .solvefile import Move, Phase, SolveFile
 from .video import Video
 
@@ -173,7 +173,8 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
         back = follow(video, setup, SOLVED, solved, first or 0, progress=log, beam=beam)
         track = _best_of(track, back, fps)
     lost = lost_at(match_quality(track, fps), fps)
-    track = refine(video, setup, track[:lost], beam=2 * beam, progress=log) + (track[lost:] if lost else [])
+    good = refine(video, setup, track[:lost], beam=2 * beam, progress=log)
+    track = drop_needless_turns(video, setup, good, progress=log) + (track[lost:] if lost else [])
     save_track(track, out_dir / "track.pkl")
     source = {"video": path.name, "fps": video.source_fps, "frames": video.source_frames}
     sf = build_solve(track, fps, source, solver_faces_camera, video.stride)

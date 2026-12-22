@@ -10,11 +10,16 @@ if they arrive at the same cube and fit the pictures clearly better.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
-from .fit import score_many, shrink
+from .cube import FACES
+from .fit import fit_many, score_many, shrink
+from .follow import _PERM as PERM
 from .follow import SETTLE, Hyp, follow
 
+OPPOSITE = {FACES.index(a): FACES.index(b) for a, b in ("UD", "DU", "LR", "RL", "FB", "BF")}
 WEAK = 0.7  # of the usual evidence, averaged over WINDOW frames
 CLEAR = 0.85
 WINDOW = 15
@@ -83,4 +88,60 @@ def refine(video, setup, track: list[Hyp], beam: int = 180, progress=None) -> li
     return track
 
 
-__all__ = ["refine", "weak_stretches"]
+def drop_needless_turns(video, setup, track: list[Hyp], progress=None) -> list[Hyp]:
+    """Remove turns that are undone again without anything in the pictures
+    asking for them, as happens to a layer that is hidden in the hand."""
+    pixels = setup.colors.model()
+    track = list(track)
+    dropped = 0
+    i = 0
+    while i < len(track):
+        pair = _undone(track, i)
+        if pair is None:
+            i += 1
+            continue
+        k, sign, a, b = pair
+        while a > 0 and track[a - 1].layer == k and not track[a - 1].quarters:
+            a -= 1
+        while b + 1 < len(track) and track[b + 1].layer == k and not track[b + 1].quarters:
+            b += 1
+        plain = [_without(track[n], k, sign, pair[2] <= n < pair[3]) for n in range(a, b + 1)]
+        need = 0.0
+        for (_, image), h, p in zip(video.read([h.frame for h in plain]), track[a: b + 1], plain):
+            L = pixels.evidence(shrink(image))
+            both = fit_many(L, [h.state, p.state], [h.R, p.R], [h.t, p.t], [h.layer, p.layer], [h.theta, p.theta],
+                            [0.1, 0.0], [0, 0], setup.f, setup.ref_area, n=64, iters=6)
+            need += both[1][0] - both[1][1]
+            p.R, p.t, p.evidence = both[2][1], both[3][1], float(both[1][1])
+        if need < 2 * PER_TURN:
+            track[a: b + 1] = plain
+            dropped += 1
+        i += 1
+    if progress and dropped:
+        progress(f"dropped {dropped} there-and-back turns the pictures don't show")
+    return track
+
+
+def _undone(track: list[Hyp], i: int):
+    """(layer, sign, i, j) if the turn at i is undone at j with nothing but
+    turns of the opposite layer in between."""
+    if len(track[i].quarters) != 1:
+        return None
+    k, sign = track[i].quarters[0]
+    for j in range(i + 1, len(track)):
+        for layer, s in track[j].quarters:
+            if layer == k:
+                return (k, sign, i, j) if s == -sign and len(track[j].quarters) == 1 else None
+            if layer != OPPOSITE[k]:
+                return None
+    return None
+
+
+def _without(h: Hyp, k: int, sign: int, between: bool) -> Hyp:
+    """The same moment without the turn of layer k (or its undoing)."""
+    return replace(h, state=h.state[PERM[k, -sign]] if between else h.state,
+                   layer=-1 if h.layer == k else h.layer, theta=0.0 if h.layer == k else h.theta,
+                   quarters=tuple(q for q in h.quarters if q[0] != k), hidden=False, price=0.0)
+
+
+__all__ = ["drop_needless_turns", "refine", "weak_stretches"]

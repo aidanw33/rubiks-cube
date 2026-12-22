@@ -107,6 +107,11 @@ def choose_colors(records, size, parts: int = 4) -> ColorModel:
     return model
 
 
+def _typical_bgr(colors: ColorModel, name: str) -> np.ndarray:
+    lab = np.asarray(colors.centers_lab[colors.names.index(name)], float)
+    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8)[None, None], cv2.COLOR_LAB2BGR)[0, 0].astype(float)
+
+
 def usual_depth(depths) -> float:
     """The distance most frames agree on. A median would land anywhere when
     the cube is held elsewhere for a while or many readings are wrong."""
@@ -175,8 +180,11 @@ def measure(video: Video, records, colors, since: float = 0.0) -> Setup:
             if len(idx):
                 pick = rng.choice(idx, n)
                 background.append(small[ys[pick], xs[pick]])
-    if any(not s for s in samples):
-        raise RuntimeError("not all six colors were seen")
+    for c, name in enumerate(COLORS):
+        if len(samples[c]) < 5:
+            # Hardly seen in these frames, as the first side solved often is
+            # later on: start from the color model's idea of it.
+            samples[c].append(np.clip(rng.normal(_typical_bgr(colors, name), 12.0, (400, 3)), 0, 255))
     model = ColorLearner([np.vstack(s) for s in samples], np.vstack(background))
     return Setup(f * IMAGE_SCALE, (cell * IMAGE_SCALE) ** 2, model, {s[0]: s[2][1:] for s in good},
                  {s[0]: [(x[0], x[1]) for x in s[1]] for s in good})
