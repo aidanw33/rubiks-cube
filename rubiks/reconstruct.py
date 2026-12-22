@@ -5,16 +5,17 @@
 2. Follow the cube frame by frame from the scramble until it is solved
    (:mod:`rubiks.follow`). If that loses the cube, or the scramble was never
    shown, follow it backward from the solved cube too.
-3. Turn the track into moves as the solver made them, with x/y/z rotations
+3. Look again at the hard stretches with what was learned (:mod:`rubiks.refine`).
+4. Turn the track into moves as the solver made them, with x/y/z rotations
    (:mod:`rubiks.handheld`).
-4. Check that every move leads to the next (:mod:`rubiks.continuity`).
+5. Check that every move leads to the next (:mod:`rubiks.continuity`).
 
 Nothing is filled in. If the cube is lost, the file ends there and says so.
 """
 
 from __future__ import annotations
 
-import copy
+import pickle
 import time
 from pathlib import Path
 
@@ -29,10 +30,12 @@ from .follow import SAME_HOLD, SETTLE, Hyp, _is_solved, follow
 from .frames import cached_frames, calibrate_colors
 from .handheld import as_held, permutation, turns
 from .observe import build_segments
+from .refine import refine
 from .solvefile import Move, Phase, SolveFile
 from .video import Video
 
 READ_EVERY = 3  # one frame in this many is read for colors, the scramble and the solved cube
+TRACK_FIELDS = ("frame", "state", "R", "t", "layer", "theta", "evidence", "quarters", "hidden", "price")
 PAUSE = 3.0  # seconds without a turn that can be the inspection
 SOLVED = Cube().state
 LOST_FOR = 2.0  # seconds of poor match that mean the cube was lost
@@ -161,7 +164,7 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
     if first is not None:
         log(f"scramble: {scramble.state}")
         log(f"following the cube from {first / fps:.1f}s")
-        track = follow(video, copy.deepcopy(setup), scramble.state, first, progress=log, beam=beam)
+        track = follow(video, setup, scramble.state, first, progress=log, beam=beam)
     else:
         log("the scramble could not be read, so it will be worked out from the solved cube")
     if solved is not None and solved > (first or 0) and not (track and is_whole(track, fps)):
@@ -169,6 +172,9 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
             log("the cube was lost on the way to solved; following it back from the solved cube too")
         back = follow(video, setup, SOLVED, solved, first or 0, progress=log, beam=beam)
         track = _best_of(track, back, fps)
+    lost = lost_at(match_quality(track, fps), fps)
+    track = refine(video, setup, track[:lost], beam=2 * beam, progress=log) + (track[lost:] if lost else [])
+    save_track(track, out_dir / "track.pkl")
     source = {"video": path.name, "fps": video.source_fps, "frames": video.source_frames}
     sf = build_solve(track, fps, source, solver_faces_camera, video.stride)
     problems = sf.check() + check_continuity(sf)
@@ -178,6 +184,12 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
         log("check: every move leads to the next")
     log(f"{sf.turn_count()} turns, {len(sf.moves) - sf.turn_count()} rotations. {sf.notes.split('. ')[-1]}")
     return sf
+
+
+def save_track(track: list[Hyp], path: Path) -> None:
+    """The cube in every frame, for looking into a solve that went wrong."""
+    with open(path, "wb") as fh:
+        pickle.dump([{k: getattr(h, k) for k in TRACK_FIELDS} for h in track], fh)
 
 
 def _best_of(forward: list[Hyp] | None, back: list[Hyp], fps: float) -> list[Hyp]:

@@ -33,7 +33,7 @@ What the video needs:
 - The camera facing you. If it looks over your shoulder instead, add
   `--camera-behind` so the moves are named from your side of the cube.
 
-Run time on a laptop is roughly 1 minute of reading plus 4–5 minutes of
+Run time on a laptop is roughly 1 minute of reading plus 5–7 minutes of
 tracking per minute of video. Running the same video again
 reuses the cached frame readings.
 
@@ -46,6 +46,10 @@ scores that against the pixels (`rubiks/fit.py`, `rubiks/follow.py`). A state
 can only change by a legal layer turn, so every move follows from the one
 before it. Turning the whole cube is seen directly as a change in how it is
 held, and is written as an x, y or z move (`rubiks/handheld.py`).
+
+Stretches where the picture backs the track only weakly are followed a second
+time with the colors learned from the whole video, and corrected if that fits
+clearly better (`rubiks/refine.py`).
 
 Nothing is computed to fill a gap. If the cube is lost, the solve file stops
 there and says so in its notes. `rubiks/continuity.py` then checks the result:
@@ -69,6 +73,7 @@ faster than a hand could make it.
 | `rubiks/camera.py` | Camera focal length, cube size and first pose from clear faces |
 | `rubiks/fit.py` | Scores a 3D cube against a frame's pixels and refines its pose |
 | `rubiks/follow.py` | Follows the cube through every frame: pose, turning layer and state |
+| `rubiks/refine.py` | Follows the hard stretches a second time with everything learned from the video |
 | `rubiks/handheld.py` | Turns the track into moves as held, with x/y/z rotations |
 | `rubiks/continuity.py` | Checks that the moves are continuous and physically possible |
 | `scripts/read_video.py` | Run the reader on a video and write debug output |

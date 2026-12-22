@@ -125,3 +125,14 @@ def test_reads_fast_large_video_as_30_fps_at_a_working_size(tmp_path):
     back = list(v.read_back(25, 4, lambda im: im.mean(), chunk=8))
     assert [i for i, _ in back] == list(range(25, 3, -1))
     assert all(abs(m - 8 * i) < 4 for i, m in back)
+
+
+def test_weak_stretches_are_bracketed_by_clear_frames():
+    from rubiks.refine import weak_stretches
+
+    track = _track(["R", "U'", "F"], wait=100)
+    for h in track[150:180]:
+        h.evidence = 4.0
+    [(a, b)] = weak_stretches(track)
+    assert 120 < a < 150 and 180 <= b < 200
+    assert weak_stretches(_track(["R", "U"], wait=100)) == []

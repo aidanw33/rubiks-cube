@@ -59,6 +59,7 @@ class Hyp:
     parent: "Hyp | None" = None
     quarters: tuple = ()  # (layer, +1 or -1) quarter turns passed on this step
     hidden: bool = False  # those turns were out of sight and known only by their result
+    price: float = 0.0  # cost of this step beyond the evidence: turns begun, jumps
 
 
 def _canonical(state, layer, theta):
@@ -160,6 +161,7 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
         if any(np.vdot(c.R, R) > SAME_HOLD for R in held):
             continue
         held.append(c.R)
+        c.price = c.cost - c.parent.cost + c.evidence
         if c.parent is not None and abs(c.parent.frame - frame) == 1:
             c.vR = c.R @ c.parent.R.T
             c.vt = c.t - c.parent.t
@@ -167,17 +169,22 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
     return out
 
 
-def follow(video: Video, setup, state: str, first: int, last: int | None = None, progress=None,
-           beam: int = 90) -> list[Hyp]:
+def follow(video: Video, setup, state, first: int, last: int | None = None, progress=None, beam: int = 90,
+           start: Hyp | None = None, goal: Hyp | None = None, learn: bool = True) -> list[Hyp]:
     """Track the cube from ``first`` (a frame with a pose in setup.poses) to
     ``last``, forward or, when ``last`` is the earlier one, backward in time.
     Returns one Hyp per frame in the video's order: the best explanation of
     the whole stretch, not the best guess of each frame on its own. Going
-    forward it stops once the cube has been solved for a moment."""
+    forward it stops once the cube has been solved for a moment.
+
+    ``start`` takes the pose from a track instead. With ``goal``, only
+    explanations that arrive at that cube, held that way, count: the result
+    is empty if there are none."""
     back = last is not None and last < first
     way = -1 if back else 1
-    colors = np.array([COLORS.index(c) for c in state])
-    hyps = [Hyp(colors, *setup.poses[first], frame=first - way)]
+    colors = np.array([COLORS.index(c) for c in state]) if isinstance(state, str) else state
+    pose = (start.R, start.t) if start else setup.poses[first]
+    hyps = [Hyp(colors, *pose, frame=first - way)]
     pixels = setup.colors.model()
     recent: dict[int, np.ndarray] = {}  # frames to learn colors from
     if back:
@@ -187,17 +194,22 @@ def follow(video: Video, setup, state: str, first: int, last: int | None = None,
     solved_for = 0
     for count, (frame, small) in enumerate(images, 1):
         hyps = step(hyps, pixels.evidence(small), frame, setup.f, setup.ref_area, beam=beam)
-        if count % LEARN_STEP == 0:
+        if learn and count % LEARN_STEP == 0:
             recent[frame] = small
-        if count % LEARN_EVERY == 0 or count in LEARN_FIRST:
+        if learn and (count % LEARN_EVERY == 0 or count in LEARN_FIRST):
             _learn(setup, pixels, hyps[0], recent, lambda f: (frame - f) * way >= 30)
             pixels = setup.colors.model()
             if progress and count % LEARN_EVERY == 0:
                 progress(f"followed {'back ' if back else ''}to {frame / video.fps:.0f}s, "
                          f"match {hyps[0].evidence:.0f}")
         solved_for = solved_for + 1 if _is_solved(hyps[0].state) and abs(hyps[0].theta) < SETTLE else 0
-        if not back and solved_for >= SOLVED_FOR and not _is_solved(colors):
+        if not back and goal is None and solved_for >= SOLVED_FOR and not _is_solved(colors):
             break
+    if goal is not None:
+        hyps = [h for h in hyps if (h.state == goal.state).all() and np.vdot(h.R, goal.R) > SAME_HOLD
+                and abs(h.theta) < SETTLE]
+        if not hyps:
+            return []
     track = path(hyps[0])[1:]
     return in_reverse(track) if back else track
 
@@ -218,7 +230,7 @@ def in_reverse(track: list[Hyp]) -> list[Hyp]:
         q = tuple((k, -s) for k, s in reversed(later.quarters)) if later else ()
         h = track[i]
         out.append(Hyp(h.state, h.R, h.t, h.layer, h.theta, h.cost, h.evidence, frame=h.frame,
-                       quarters=q, hidden=bool(later and later.hidden)))
+                       quarters=q, hidden=bool(later and later.hidden), price=h.price))
     return out
 
 

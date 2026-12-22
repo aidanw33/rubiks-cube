@@ -13,7 +13,7 @@ from .cube import FACES, _BASE, _NORMAL, _rotation_matrix, format_move, move_per
 from .follow import Hyp
 
 _OPPOSITE = {"U": "D", "D": "U", "L": "R", "R": "L", "F": "B", "B": "F"}
-TOO_BRIEF = 8  # frames in which nobody turns a layer and turns it back
+TOO_BRIEF = 12  # frames in which nobody turns a layer and turns it back
 SAME_REGRIP = 20  # frames between rotations that count as one movement
 ALIGNED = 0.25  # radians: a layer this close to square is not mid-turn
 
