@@ -15,21 +15,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .video import Video
 from .vision.colors import ColorModel, calibrate, sample_face
 from .vision.grid import fit_faces
 from .vision.stickers import detect_junctions, detect_stickers
 
 FrameRecord = tuple[int, float, list[dict]]
-
-
-def video_info(path: str | Path) -> tuple[int, float]:
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
-        raise FileNotFoundError(f"cannot open video: {path}")
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    cap.release()
-    return n, fps
 
 
 def read_frame_record(image: np.ndarray) -> list[dict]:
@@ -40,31 +31,20 @@ def read_frame_record(image: np.ndarray) -> list[dict]:
 
 
 def _read_chunk(args) -> list[FrameRecord]:
-    path, frames, fps = args
+    path, frames = args
     cv2.setNumThreads(1)  # the pool already uses every core
-    cap = cv2.VideoCapture(str(path))
-    at = frames[0]
-    cap.set(cv2.CAP_PROP_POS_FRAMES, at)
-    out = []
-    for i in frames:
-        while at < i and cap.grab():
-            at += 1
-        ok, frame = cap.read()
-        if not ok:
-            break
-        at += 1
-        out.append((i, i / fps, read_frame_record(frame)))
-    cap.release()
-    return out
+    video = Video(path)
+    return [(i, i / video.fps, read_frame_record(image)) for i, image in video.read(frames)]
 
 
 def read_frames(path: str | Path, frames=None, workers: int = 4, chunk: int = 40,
                 progress=None) -> tuple[list[FrameRecord], float]:
     """Read frames of a video (all of them by default) in parallel.
     Returns (records, fps)."""
-    n, fps = video_info(path)
-    frames = list(range(n)) if frames is None else list(frames)
-    jobs = [(str(path), frames[a: a + chunk], fps) for a in range(0, len(frames), chunk)]
+    video = Video(path)
+    fps = video.fps
+    frames = list(range(video.n)) if frames is None else list(frames)
+    jobs = [(str(path), frames[a: a + chunk]) for a in range(0, len(frames), chunk)]
     records: list[FrameRecord] = []
     pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
     results = pool.map(_read_chunk, jobs) if pool else map(_read_chunk, jobs)

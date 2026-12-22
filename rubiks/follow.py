@@ -21,6 +21,7 @@ import numpy as np
 
 from .cube import FACES, _NORMAL, _rotation_matrix, move_permutation
 from .fit import COLORS, fit_many, score_many, shrink
+from .video import Video
 
 QUARTER = np.pi / 2
 START_TURN = 4.0  # evidence a turn must earn before it is believed
@@ -31,8 +32,10 @@ MOVING = 0.12  # a layer turned further than this is mid-turn
 STARTS_WITHIN = 20.0  # only cubes this close to the best one start turns
 LEADERS = 25  # explanations fitted with full care
 LEARN_EVERY = 300  # frames between updates of the color model
+LEARN_FIRST = (60, 100, 150, 220)  # sooner at the start, when it knows least
 LEARN_STEP = 6  # one frame in this many is learned from
 SAME_HOLD = 1 + 2 * np.cos(0.6)  # trace of the rotation between two poses 0.6 rad apart
+SOLVED_FOR = 45  # frames of a solved cube after which the solve is over
 SETTLE = 0.35  # a layer this close to aligned may count as at rest
 _PERM = {(k, s): move_permutation(FACES[k] + ("" if s > 0 else "'")) for k in range(6) for s in (1, -1)}
 # Every completed turn: its quarter turns, its facelet permutation, and the
@@ -55,6 +58,7 @@ class Hyp:
     frame: int = -1
     parent: "Hyp | None" = None
     quarters: tuple = ()  # (layer, +1 or -1) quarter turns passed on this step
+    hidden: bool = False  # those turns were out of sight and known only by their result
 
 
 def _canonical(state, layer, theta):
@@ -144,7 +148,7 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
         for (c, q, st, R), ev in zip(cand, e):
             cost = c.cost + c.evidence - ev + HIDDEN
             if cost < best + prune:
-                allc.append(Hyp(st, R, c.t, -1, 0.0, cost, ev, None, None, frame, c.parent, q))
+                allc.append(Hyp(st, R, c.t, -1, 0.0, cost, ev, None, None, frame, c.parent, q, True))
     # One entry per state, turn in progress and way of holding the cube.
     out, seen = [], {}
     best = min(c.cost for c in allc)
@@ -156,53 +160,75 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
         if any(np.vdot(c.R, R) > SAME_HOLD for R in held):
             continue
         held.append(c.R)
-        if c.parent is not None and c.parent.frame == frame - 1:
+        if c.parent is not None and abs(c.parent.frame - frame) == 1:
             c.vR = c.R @ c.parent.R.T
             c.vt = c.t - c.parent.t
         out.append(c)
     return out
 
 
-def follow(video, setup, state: str, first: int, last: int | None = None, progress=None,
+def follow(video: Video, setup, state: str, first: int, last: int | None = None, progress=None,
            beam: int = 90) -> list[Hyp]:
     """Track the cube from ``first`` (a frame with a pose in setup.poses) to
-    ``last``. Returns one Hyp per frame: the best explanation of the whole
-    stretch, not the best guess of each frame on its own."""
-    import cv2
-
-    cap = cv2.VideoCapture(str(video))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+    ``last``, forward or, when ``last`` is the earlier one, backward in time.
+    Returns one Hyp per frame in the video's order: the best explanation of
+    the whole stretch, not the best guess of each frame on its own. Going
+    forward it stops once the cube has been solved for a moment."""
+    back = last is not None and last < first
+    way = -1 if back else 1
     colors = np.array([COLORS.index(c) for c in state])
-    hyps = [Hyp(colors, *setup.poses[first], frame=first - 1)]
+    hyps = [Hyp(colors, *setup.poses[first], frame=first - way)]
     pixels = setup.colors.model()
     recent: dict[int, np.ndarray] = {}  # frames to learn colors from
-    frame = first
-    while last is None or frame <= last:
-        ok, image = cap.read()
-        if not ok:
-            break
-        small = shrink(image)
+    if back:
+        images = video.read_back(first, last, shrink)
+    else:
+        images = ((i, shrink(im)) for i, im in video.read(range(first, video.n if last is None else last + 1)))
+    solved_for = 0
+    for count, (frame, small) in enumerate(images, 1):
         hyps = step(hyps, pixels.evidence(small), frame, setup.f, setup.ref_area, beam=beam)
-        if frame % LEARN_STEP == 0:
+        if count % LEARN_STEP == 0:
             recent[frame] = small
-        if frame % LEARN_EVERY == 0:
-            _learn(setup, pixels, hyps[0], recent, frame - 30)
+        if count % LEARN_EVERY == 0 or count in LEARN_FIRST:
+            _learn(setup, pixels, hyps[0], recent, lambda f: (frame - f) * way >= 30)
             pixels = setup.colors.model()
-            if progress:
-                progress(f"followed to frame {frame}, match {hyps[0].evidence:.0f}, "
-                         f"{len(hyps)} explanations in play")
-        frame += 1
-    cap.release()
-    return path(hyps[0])[1:]
+            if progress and count % LEARN_EVERY == 0:
+                progress(f"followed {'back ' if back else ''}to {frame / video.fps:.0f}s, "
+                         f"match {hyps[0].evidence:.0f}")
+        solved_for = solved_for + 1 if _is_solved(hyps[0].state) and abs(hyps[0].theta) < SETTLE else 0
+        if not back and solved_for >= SOLVED_FOR and not _is_solved(colors):
+            break
+    track = path(hyps[0])[1:]
+    return in_reverse(track) if back else track
 
 
-def _learn(setup, pixels, best: Hyp, recent: dict, until: int) -> None:
-    """Add the frames up to ``until`` to the color model, where the track is
-    beyond doubt: the picture backs it as well as in the best stretches."""
+def _is_solved(state: np.ndarray) -> bool:
+    faces = state.reshape(6, 9)
+    return bool((faces == faces[:, :1]).all())
+
+
+def in_reverse(track: list[Hyp]) -> list[Hyp]:
+    """A track made backward in time, as if it had been made forward: every
+    turn is undone, and belongs to the frame after it instead of before."""
+    out = []
+    for i in range(len(track) - 1, -1, -1):
+        # Going from the video's frame before to this one undoes what the
+        # backward track did between them.
+        later = track[i + 1] if i + 1 < len(track) else None
+        q = tuple((k, -s) for k, s in reversed(later.quarters)) if later else ()
+        h = track[i]
+        out.append(Hyp(h.state, h.R, h.t, h.layer, h.theta, h.cost, h.evidence, frame=h.frame,
+                       quarters=q, hidden=bool(later and later.hidden)))
+    return out
+
+
+def _learn(setup, pixels, best: Hyp, recent: dict, ready) -> None:
+    """Add the frames that are ``ready`` to the color model, where the track
+    is beyond doubt: the picture backs it as well as in the best stretches."""
     track = path(best)[1:]
     good = 0.75 * np.percentile([h.evidence for h in track], 80)
     at = {h.frame: h for h in track}
-    for f in [f for f in recent if f <= until]:
+    for f in [f for f in recent if ready(f)]:
         small, h = recent.pop(f), at.get(f)
         if h is not None and h.evidence > good:
             setup.colors.add(small, pixels.table, h.state, h.R, h.t, h.layer, h.theta, setup.f)

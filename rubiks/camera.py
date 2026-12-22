@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -16,6 +15,7 @@ from .cube import FACES, NORMALS, POSITIONS, SOLVED_COLORS
 from .fit import COLORS, IMAGE_SCALE, ColorLearner
 from .observe import frame_faces
 from .track import rotated_slots
+from .video import Video
 
 _CENTERS = (POSITIONS + 0.5 * NORMALS).astype(float)
 _FACE_OF = {c: f for f, c in SOLVED_COLORS.items()}
@@ -28,6 +28,7 @@ class Setup:
     ref_area: float  # typical area of one sticker cell, same scale
     colors: ColorLearner  # what sticker and background pixels look like
     poses: dict[int, tuple[np.ndarray, np.ndarray]]  # frame -> (R, t)
+    faces: dict[int, list[tuple[str, list[bool]]]]  # same frames: the two faces read, as (colors, known)
 
 
 def pose_from_faces(faces, f: float, size) -> tuple[float, np.ndarray, np.ndarray] | None:
@@ -48,7 +49,7 @@ def pose_from_faces(faces, f: float, size) -> tuple[float, np.ndarray, np.ndarra
     return best
 
 
-def measure(video: str | Path, records, colors) -> Setup:
+def measure(video: Video, records, colors) -> Setup:
     """records: frame readings (rubiks.frames); colors: their ColorModel."""
     pairs = []
     for frame, _, rec in records:
@@ -57,10 +58,9 @@ def measure(video: str | Path, records, colors) -> Setup:
             pairs.append((frame, g))
     if len(pairs) < 5:
         raise RuntimeError("the cube was never seen clearly with two faces in view")
-    cap = cv2.VideoCapture(str(video))
-    w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    w, h = video.size
     step = max(1, len(pairs) // 60)
-    trials = [w * k for k in (0.7, 0.85, 1.0, 1.2, 1.4, 1.7)]
+    trials = [max(w, h) * k for k in (0.7, 0.85, 1.0, 1.2, 1.4, 1.7)]
 
     def error(f):
         es = [pose_from_faces(g, f, (w, h)) for _, g in pairs[::step]]
@@ -79,13 +79,9 @@ def measure(video: str | Path, records, colors) -> Setup:
     samples: list[list] = [[] for _ in COLORS]
     background = []
     keep = {s[0] for s in good[:: max(1, len(good) // 150)]}
-    for fr, g, (_, R, t) in good:
-        if fr not in keep:
-            continue
-        cap.set(cv2.CAP_PROP_POS_FRAMES, fr)
-        ok, im = cap.read()
-        if not ok:
-            continue
+    by_frame = {s[0]: s for s in good}
+    for fr, im in video.read(sorted(keep)):
+        _, g, (_, R, t) = by_frame[fr]
         small = cv2.resize(im, None, fx=IMAGE_SCALE, fy=IMAGE_SCALE, interpolation=cv2.INTER_AREA)
         sh, sw = small.shape[:2]
         for cols, known, cen, a, b in g:
@@ -109,8 +105,8 @@ def measure(video: str | Path, records, colors) -> Setup:
             if len(idx):
                 pick = rng.choice(idx, n)
                 background.append(small[ys[pick], xs[pick]])
-    cap.release()
     if any(not s for s in samples):
         raise RuntimeError("not all six colors were seen")
     model = ColorLearner([np.vstack(s) for s in samples], np.vstack(background))
-    return Setup(f * IMAGE_SCALE, (cell * IMAGE_SCALE) ** 2, model, {s[0]: s[2][1:] for s in good})
+    return Setup(f * IMAGE_SCALE, (cell * IMAGE_SCALE) ** 2, model, {s[0]: s[2][1:] for s in good},
+                 {s[0]: [(x[0], x[1]) for x in s[1]] for s in good})
