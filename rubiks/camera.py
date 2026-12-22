@@ -13,9 +13,11 @@ import numpy as np
 
 from .cube import FACES, NORMALS, POSITIONS, SOLVED_COLORS
 from .fit import COLORS, IMAGE_SCALE, ColorLearner
+from .frames import calibrate_colors
 from .observe import frame_faces
 from .track import rotated_slots
 from .video import Video
+from .vision.colors import ColorModel, calibrate
 
 _CENTERS = (POSITIONS + 0.5 * NORMALS).astype(float)
 _FACE_OF = {c: f for f, c in SOLVED_COLORS.items()}
@@ -59,6 +61,52 @@ def _pairs(records, colors) -> list[tuple]:
     return out
 
 
+def _fits(pose, f: float) -> bool:
+    """Two faces of one cube fit together; misread ones don't."""
+    return pose is not None and pose[0] < 0.08 * f / pose[2][2]
+
+
+def choose_colors(records, size, parts: int = 4) -> ColorModel:
+    """Color model for this video, from the frames that show the cube.
+
+    Taken over the whole video it can go wrong when much of it shows something
+    else (a room, a shirt, hands). So models of stretches of the video compete
+    with it: the one wins under which the most pairs of faces fit together as
+    sides of one cube. Those faces alone then give the final colors."""
+    n = len(records)
+    f = 0.9 * max(size)
+    at = {r[0]: r[2] for r in records}
+
+    def fitting(model):
+        """(frames whose faces fit, their sampled colors)"""
+        frames, samples = 0, []
+        for frame, g in _pairs(records, model):
+            if not _fits(pose_from_faces(g, f, size), f):
+                continue
+            frames += 1
+            centers = [x[2] for x in g]
+            samples += [x["bgr"][x["detected"]] for x in at[frame]
+                        if any(np.allclose(x["origin"] + x["a"] + x["b"], c) for c in centers)]
+        return frames, samples
+
+    stretches = [(0, n)] + [(i * n // (2 * parts), (i + 2) * n // (2 * parts)) for i in range(2 * parts - 1)]
+    model, frames, samples = None, -1, []
+    for a, b in stretches:
+        tried = calibrate_colors(records[a:b])
+        found, seen = fitting(tried)
+        if found > frames:
+            model, frames, samples = tried, found, seen
+    for _ in range(3):
+        if sum(map(len, samples)) < 100:
+            break
+        tried = calibrate(np.vstack(samples))
+        found, seen = fitting(tried)
+        if found < 0.9 * frames:
+            break
+        model, frames, samples = tried, max(found, frames), seen
+    return model
+
+
 def usual_depth(depths) -> float:
     """The distance most frames agree on. A median would land anywhere when
     the cube is held elsewhere for a while or many readings are wrong."""
@@ -89,8 +137,7 @@ def measure(video: Video, records, colors, since: float = 0.0) -> Setup:
     if errors[f] > 0.92 * errors[trials[0]]:
         f = trials[0]
     solved = [(fr, g, pose_from_faces(g, f, (w, h))) for fr, g in pairs]
-    # Two faces of one cube fit together; misread ones don't.
-    fitting = [s for s in solved if s[2] and s[2][0] < 0.08 * f / s[2][2][2]]
+    fitting = [s for s in solved if _fits(s[2], f)]
     if len(fitting) < 5:
         raise RuntimeError(f"could not work out the cube's position: only {len(fitting)} of {len(pairs)} "
                            "frames with two faces in view fit a cube")

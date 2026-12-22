@@ -147,3 +147,40 @@ def test_cube_distance_ignores_other_stretches_and_misreadings():
     far = rng.normal(45, 1, 30)
     junk = rng.uniform(5, 200, 40)
     assert abs(usual_depth(np.concatenate([solve, far, junk])) - 22) < 2
+
+
+def test_colors_are_learned_from_the_cube_not_the_room():
+    from rubiks.camera import _CENTERS, choose_colors
+    from rubiks.follow import _orthonormal
+
+    bgr = {"W": (225, 225, 225), "Y": (40, 215, 230), "G": (80, 160, 30), "B": (175, 80, 20),
+           "R": (45, 35, 190), "O": (30, 110, 240)}
+    state = Cube().apply("R U2 F' L D B2 R' U F2").state
+    rng = np.random.default_rng(3)
+    f, records, truth = 0.9 * 1280, [], []
+    room = np.array([[90, 120, 190], [60, 80, 140], [120, 150, 215], [40, 60, 90], [150, 120, 90], [70, 70, 75]], float)
+    for i in range(240):
+        faces = []
+        for _ in range(2):  # things in the room that look like grids
+            a, b = np.array([rng.uniform(20, 60), 5.0]), np.array([-5.0, rng.uniform(20, 60)])
+            faces.append(dict(bgr=room[rng.integers(0, 6, (3, 3))] + rng.normal(0, 12, (3, 3, 3)),
+                              detected=np.ones((3, 3), bool), origin=rng.uniform(100, 500, 2), a=a, b=b,
+                              certain=True, nj=4))
+        records.append((3 * i, i / 10, faces))
+    tilt = _orthonormal(np.array([[1, 0, 0], [0, -0.7, 0.7], [0, -0.7, -0.7]]))
+    for i in range(240, 320):
+        R = _orthonormal(tilt + rng.normal(0, 0.08, (3, 3)))
+        faces = []
+        for face in "UF":
+            slots = rotated_slots(face, 0)
+            p = _CENTERS[slots] @ R.T + [0, 0, 22]
+            q = (p[:, :2] / p[:, 2:] * f + [640, 360]).reshape(3, 3, 2)
+            px = np.array([bgr[state[s]] for s in slots], float).reshape(3, 3, 3) * rng.uniform(0.75, 1.0)
+            faces.append(dict(bgr=px + rng.normal(0, 5, px.shape), detected=np.ones((3, 3), bool),
+                              origin=q[0, 0], a=(q[0, 2] - q[0, 0]) / 2, b=(q[2, 0] - q[0, 0]) / 2,
+                              certain=True, nj=4))
+            truth.append((faces[-1]["bgr"], "".join(state[s] for s in slots)))
+        records.append((3 * i, i / 10, faces))
+    model = choose_colors(records, (1280, 720))
+    read = ["".join(model.classify(px)[0].ravel()) for px, _ in truth]
+    assert np.mean([a == b for r, (_, w) in zip(read, truth) for a, b in zip(r, w)]) > 0.98

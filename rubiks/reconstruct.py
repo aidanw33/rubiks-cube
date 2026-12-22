@@ -22,12 +22,12 @@ from pathlib import Path
 import numpy as np
 
 from .bounds import find_scramble, first_view, solved_view
-from .camera import measure
+from .camera import choose_colors, measure
 from .continuity import check_continuity
 from .cube import Cube
 from .fit import COLORS
 from .follow import SAME_HOLD, SETTLE, Hyp, _is_solved, follow
-from .frames import cached_frames, calibrate_colors
+from .frames import cached_frames
 from .handheld import as_held, permutation, turns
 from .observe import build_segments
 from .refine import refine
@@ -151,7 +151,7 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
     wanted = list(range(0, video.n, READ_EVERY))
     log(f"reading {path.name}: {len(wanted)} frames for colors, the scramble and the solved cube")
     records, _ = cached_frames(path, out_dir / "frames.pkl", wanted, workers=workers, progress=log)
-    colors = calibrate_colors(records)
+    colors = choose_colors(records, video.size)
     scramble = find_scramble(build_segments(records, colors))
     setup = measure(video, records, colors, since=scramble.t0 if scramble else 0.0)
     first = first_view(setup, scramble.state, scramble.t0, scramble.t1, fps) if scramble else None
