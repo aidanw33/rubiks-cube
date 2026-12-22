@@ -49,15 +49,31 @@ def pose_from_faces(faces, f: float, size) -> tuple[float, np.ndarray, np.ndarra
     return best
 
 
-def measure(video: Video, records, colors) -> Setup:
-    """records: frame readings (rubiks.frames); colors: their ColorModel."""
-    pairs = []
+def _pairs(records, colors) -> list[tuple]:
+    """(frame, its two clearest faces) wherever two different faces were read."""
+    out = []
     for frame, _, rec in records:
-        g = [x for x in frame_faces(rec, colors, with_geometry=True)][:2]
+        g = frame_faces(rec, colors, with_geometry=True)[:2]
         if len(g) == 2 and g[0][0][4] != g[1][0][4]:
-            pairs.append((frame, g))
+            out.append((frame, g))
+    return out
+
+
+def usual_depth(depths) -> float:
+    """The distance most frames agree on. A median would land anywhere when
+    the cube is held elsewhere for a while or many readings are wrong."""
+    d = np.sort(np.asarray(depths, float))
+    ends = np.searchsorted(d, d * 1.5, side="right")
+    i = int(np.argmax(ends - np.arange(len(d))))
+    return float(np.median(d[i: ends[i]]))
+
+
+def measure(video: Video, records, colors, since: float = 0.0) -> Setup:
+    """records: frame readings (rubiks.frames); colors: their ColorModel.
+    ``since``: seconds; the scrambling before it may be held differently."""
+    pairs = _pairs([r for r in records if r[1] >= since], colors)
     if len(pairs) < 5:
-        raise RuntimeError("the cube was never seen clearly with two faces in view")
+        raise RuntimeError(f"the cube was seen clearly with two faces in view in only {len(pairs)} frames")
     w, h = video.size
     step = max(1, len(pairs) // 60)
     trials = [max(w, h) * k for k in (0.9, 0.6, 0.75, 1.2, 1.6, 2.2)]
@@ -73,12 +89,14 @@ def measure(video: Video, records, colors) -> Setup:
     if errors[f] > 0.92 * errors[trials[0]]:
         f = trials[0]
     solved = [(fr, g, pose_from_faces(g, f, (w, h))) for fr, g in pairs]
-    solved = [s for s in solved if s[2]]
-    depth = float(np.median([s[2][2][2] for s in solved]))
+    # Two faces of one cube fit together; misread ones don't.
+    fitting = [s for s in solved if s[2] and s[2][0] < 0.08 * f / s[2][2][2]]
+    if len(fitting) < 5:
+        raise RuntimeError(f"could not work out the cube's position: only {len(fitting)} of {len(pairs)} "
+                           "frames with two faces in view fit a cube")
+    depth = usual_depth([s[2][2][2] for s in fitting])
     cell = f / depth  # pixels
-    good = [s for s in solved if s[2][0] < 0.08 * cell and 0.75 < s[2][2][2] / depth < 1.3]
-    if len(good) < 5:
-        raise RuntimeError("could not work out the cube's position in enough frames")
+    good = [s for s in fitting if 0.6 < s[2][2][2] / depth < 1.6]
 
     rng = np.random.default_rng(0)
     samples: list[list] = [[] for _ in COLORS]

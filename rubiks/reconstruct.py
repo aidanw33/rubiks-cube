@@ -153,7 +153,7 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
     records, _ = cached_frames(path, out_dir / "frames.pkl", wanted, workers=workers, progress=log)
     colors = calibrate_colors(records)
     scramble = find_scramble(build_segments(records, colors))
-    setup = measure(video, records, colors)
+    setup = measure(video, records, colors, since=scramble.t0 if scramble else 0.0)
     first = first_view(setup, scramble.state, scramble.t0, scramble.t1, fps) if scramble else None
     solved = solved_view(setup, fps)
     if first is None and solved is None:

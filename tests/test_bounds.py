@@ -136,3 +136,14 @@ def test_weak_stretches_are_bracketed_by_clear_frames():
     [(a, b)] = weak_stretches(track)
     assert 120 < a < 150 and 180 <= b < 200
     assert weak_stretches(_track(["R", "U"], wait=100)) == []
+
+
+def test_cube_distance_ignores_other_stretches_and_misreadings():
+    from rubiks.camera import usual_depth
+
+    rng = np.random.default_rng(0)
+    solve = rng.normal(22, 1, 40)
+    assert abs(usual_depth(solve) - 22) < 1
+    far = rng.normal(45, 1, 30)
+    junk = rng.uniform(5, 200, 40)
+    assert abs(usual_depth(np.concatenate([solve, far, junk])) - 22) < 2
