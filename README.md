@@ -33,7 +33,7 @@ What the video needs:
 - The camera facing you. If it looks over your shoulder instead, add
   `--camera-behind` so the moves are named from your side of the cube.
 
-Run time on a laptop is roughly 1 minute of reading plus 5–7 minutes of
+Run time on a laptop is roughly 1 minute of reading plus 6–9 minutes of
 tracking per minute of video. Running the same video again
 reuses the cached frame readings.
 
