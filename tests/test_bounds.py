@@ -52,15 +52,40 @@ def _setup(shown):
                   for f, s in shown.items()})
 
 
-def test_first_and_solved_views():
-    scrambled, solved = Cube().apply("R U2 F' L D B2").state, Cube().state
+def test_first_view_of_the_scramble():
+    scrambled = Cube().apply("R U2 F' L D B2").state
     before = Cube().apply("R U2 F' L D").state
     shown = {f: before for f in range(0, 30, 3)} | {f: scrambled for f in range(30, 90, 3)}
-    shown |= {f: solved for f in range(300, 330, 3)}
     setup = _setup(shown)
     assert first_view(setup, scrambled, 0.0, 5.0, 30.0) == 30
-    assert solved_view(setup, 30.0) == 327
-    assert solved_view(_setup({f: before for f in range(9)}), 30.0) is None
+
+
+def test_solved_cube_is_recognised_from_the_pixels():
+    from test_follow import AREA, BGR, F, SOLVER_FACES_CAMERA, draw, rot
+
+    from rubiks.fit import ColorLearner
+
+    rng = np.random.default_rng(0)
+    near = lambda c: np.clip(rng.normal(c, 6, (3000, 3)), 0, 255)
+    colors = ColorLearner([near(BGR[c]) for c in COLORS], near((25, 25, 25)))
+    R, t = SOLVER_FACES_CAMERA @ rot([0.5, 0.4, 0]), np.array([0.0, 0, 22])
+    states = {300: "", 310: "U", 320: "", 330: "", 340: "R"}  # frame -> turns away from solved
+
+    class Clip:
+        fps = 30.0
+
+        def read(self, frames):
+            for f in frames:
+                state = np.array([COLORS.index(c) for c in Cube().apply(states[f]).state])
+                yield f, cv2.resize(draw(state, R, t), None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
+
+    def setup(frames):
+        # As often happens, the grid reader is sure of few stickers.
+        few = [("W" * 9, [False] * 3 + [True] * 2 + [False] * 4), ("G" * 9, [False] * 4 + [True] + [False] * 4)]
+        return Setup(F, AREA, colors, {f: (R, t) for f in frames}, {f: few for f in frames})
+
+    assert solved_view(Clip(), setup(states)) == 330
+    assert solved_view(Clip(), setup([310, 340])) is None
 
 
 def _track(moves, wait=20):

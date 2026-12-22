@@ -155,7 +155,7 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
     scramble = find_scramble(build_segments(records, colors))
     setup = measure(video, records, colors, since=scramble.t0 if scramble else 0.0)
     first = first_view(setup, scramble.state, scramble.t0, scramble.t1, fps) if scramble else None
-    solved = solved_view(setup, fps)
+    solved = solved_view(video, setup)
     if first is None and solved is None:
         raise RuntimeError("found neither the scramble nor the solved cube: show all six faces before "
                            "the first turn, or hold the solved cube still at the end")

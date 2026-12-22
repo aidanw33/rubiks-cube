@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .cube import FACES, SOLVED_COLORS, Cube
+from .fit import COLORS, fit_many, score, shrink
 from .scramble import consensus_faces, reconstruct_start
 from .track import rotated_slots
 
@@ -81,15 +82,43 @@ def first_view(setup, state: str, t0: float, t1: float, fps: float) -> int | Non
     return None
 
 
-def solved_view(setup, fps: float, needed: int = 3) -> int | None:
-    """Last frame with the finished cube in clear view, confirmed by others
+def _could_show(state: str, faces, misread: int = 2) -> bool:
+    """Do the readings match the state but for a few stickers?"""
+    wrong = 0
+    for colors, known in faces:
+        face = next(f for f, c in SOLVED_COLORS.items() if c == colors[4])
+        wrong += min(sum(k and state[s] != c for s, c, k in zip(rotated_slots(face, r), colors, known))
+                     for r in range(4))
+    return wrong <= misread
+
+
+def looks_like(state: str, setup, pixels, image, R, t) -> bool:
+    """Is every sticker of the state in the picture, on at least two faces?
+    Looks at the pixels where the stickers would be; covered ones don't count."""
+    L = pixels.evidence(shrink(image))
+    colors = np.array([COLORS.index(c) for c in state])
+    fitted = fit_many(L, [colors], [R], [t], [-1], [0.0], [0.0], [0], setup.f, setup.ref_area, n=160, iters=10)
+    R, t = fitted[2][0], fitted[3][0]
+    weight = score(np.ones_like(L), colors, R, t, -1, 0.0, setup.f, setup.ref_area)[1]
+    seen = weight > 0.25
+    each = np.array([score(L, np.full(54, c), R, t, -1, 0.0, setup.f, setup.ref_area)[1] for c in range(6)])
+    each = each / np.maximum(weight, 1e-9)
+    clear = seen & (each.max(axis=0) > 1.0)
+    right = clear & (each.argmax(axis=0) == colors)
+    per_face = right.reshape(6, 9).sum(axis=1)
+    return bool((clear == right).all() and np.sort(per_face)[-2] >= 3 and per_face.max() >= 6)
+
+
+def solved_view(video, setup, needed: int = 2, tries: int = 60) -> int | None:
+    """Last frame with the finished cube in clear view, confirmed by another
     within a second or so."""
     done = "".join(SOLVED_COLORS[f] * 9 for f in FACES)
-    frames = [f for f in sorted(setup.poses)
-              if _shows(done, setup.faces[f]) and all(sum(k) >= 7 for _, k in setup.faces[f])]
-    for i in range(len(frames) - 1, needed - 2, -1):
-        if frames[i] - frames[i - needed + 1] <= 1.5 * fps:
-            return frames[i]
+    frames = [f for f in sorted(setup.poses) if _could_show(done, setup.faces[f])][-tries:]
+    pixels = setup.colors.model()
+    shown = [f for f, image in video.read(frames) if looks_like(done, setup, pixels, image, *setup.poses[f])]
+    for i in range(len(shown) - 1, needed - 2, -1):
+        if shown[i] - shown[i - needed + 1] <= 1.5 * video.fps:
+            return shown[i]
     return None
 
 
