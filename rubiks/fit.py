@@ -1,7 +1,7 @@
 """Fit a posed 3D cube to an image: the measuring core of the tracker.
 
 A guess is a cube state, a pose (rotation and position in front of a pinhole
-camera) and one layer turned by some angle. :func:`score` projects sample
+camera) and one layer (or the two around a middle one) turned by some angle. :func:`score` projects sample
 points of every visible sticker into the frame and adds up how much better
 "this sticker's color" explains each pixel than "background or hand" does.
 :func:`fit` improves pose and angle by random search around a first guess.
@@ -33,8 +33,13 @@ STICKER_CENTERS = _c.astype(np.float64)
 STICKER_NORMALS = NORMALS.astype(np.float64)
 STICKER_POINTS = np.array([[_c[i] + u * _tan[i][0] + v * _tan[i][1] for u in _off for v in _off]
                            for i in range(54)], dtype=np.float64)
-AXES = np.array([_NORMAL[f] for f in FACES], dtype=np.float64)
-IN_LAYER = np.array([[int(np.dot(p, _NORMAL[f])) == 1 for p in POSITIONS] for f in FACES])
+# What can turn: the six faces, and then, for the axes of U, R and F, both outer
+# layers together. That is how a middle-layer turn (E, M, S) looks when the
+# centers are what the cube's position is measured by.
+MIDDLES = ("U", "R", "F")
+AXES = np.array([_NORMAL[f] for f in (*FACES, *MIDDLES)], dtype=np.float64)
+IN_LAYER = np.array([[int(np.dot(p, _NORMAL[f])) == 1 for p in POSITIONS] for f in FACES]
+                    + [[int(np.dot(p, _NORMAL[f])) != 0 for p in POSITIONS] for f in MIDDLES])
 
 
 @njit(cache=True, fastmath=True)
@@ -312,30 +317,54 @@ def _smooth(hist: np.ndarray, sigma: float) -> np.ndarray:
 # Light changes how a sticker looks more than the first samples show: a shiny
 # face tilted to a lamp washes out towards white, one turned away goes dark.
 _GLARE = ((0.15, 0.05), (0.3, 0.05), (0.45, 0.05), (0.6, 0.03))  # (share of white, weight)
-_SHADE = ((0.8, 0.04), (0.6, 0.04), (0.4, 0.03))  # (brightness, weight)
+# Phones deepen shadows, which makes colors purer there: orange turns reddish.
+_SHADE = ((0.8, 1.0, 0.03), (0.6, 1.0, 0.03), (0.4, 1.0, 0.02),
+          (0.8, 1.5, 0.02), (0.6, 1.5, 0.03), (0.45, 1.5, 0.02))  # (brightness, contrast, weight)
 
 
 def _in_other_light(hist: np.ndarray) -> np.ndarray:
     """A color histogram with some of it moved to how it looks in glare and shade."""
     at = np.flatnonzero(hist)
     bgr = np.stack([at >> 10, (at >> 5) & 31, at & 31], axis=1) * 8.0 + 4
-    out = hist * (1 - sum(w for _, w in _GLARE + _SHADE))
-    for looks, change in ((_GLARE, lambda k: bgr + k * (255 - bgr)), (_SHADE, lambda k: bgr * k)):
-        for k, w in looks:
-            np.add.at(out, bin_index(change(k)), w * hist[at])
+    out = hist * (1 - sum(look[-1] for look in _GLARE + _SHADE))
+    for white, w in _GLARE:
+        np.add.at(out, bin_index(bgr + white * (255 - bgr)), w * hist[at])
+    brightest = bgr.max(axis=1, keepdims=True)
+    for k, contrast, w in _SHADE:
+        np.add.at(out, bin_index(k * brightest * (bgr / brightest) ** contrast), w * hist[at])
     return out
 
 
-def _pixel_model(colors: np.ndarray, background: np.ndarray, covered: float = 0.25) -> PixelModel:
-    """colors (6, 32768) and background (32768,): histograms that sum to 1."""
+COVERED = 0.3  # share of sticker pixels with something in front of them
+HAND_COVERS = 0.7  # share of those that are a hand
+HAND_BESIDE = 0.4  # share of hand among the pixels around the cube
+
+
+def _skin(hist: np.ndarray) -> np.ndarray:
+    """The part of a histogram with the color of skin, of any shade (its hue varies little)."""
+    at = np.arange(32768)
+    bgr = (np.stack([at >> 10, (at >> 5) & 31, at & 31], axis=1) * 8 + 4).astype(np.uint8)
+    _, cr, cb = cv2.cvtColor(bgr[None], cv2.COLOR_BGR2YCrCb)[0].T
+    return hist * ((cr >= 145) & (cr <= 175) & (cb >= 80) & (cb <= 127))
+
+
+def _pixel_model(colors: np.ndarray, background: np.ndarray) -> PixelModel:
+    """colors (6, 32768) and background (32768,): histograms that sum to 1.
+
+    Hands are told apart from the rest of the background: they hold the cube,
+    so one where a sticker should be says less against the sticker than a
+    shirt or a wall there."""
     def density(h, sigma):
         h = 0.7 * _smooth(h, sigma) + 0.3 * _smooth(h, 3 * sigma)
         return (h + 1e-15) / (h.sum() + 32768e-15)
 
     flat = 1.0 / 32768
     Pc = np.stack([0.98 * density(h, 1.0) + 0.02 * flat for h in map(_in_other_light, colors)])
-    Pb = 0.95 * density(background, 0.8) + 0.05 * flat
+    rest = 0.95 * density(background, 0.8) + 0.05 * flat
+    skin = _skin(background)
+    hand = 0.95 * density(skin, 0.8) + 0.05 * flat if skin.sum() > 0.01 else rest
     avg = Pc.mean(axis=0)
-    ref = 0.9 * Pb + 0.1 * avg
-    table = np.log(((1 - covered) * Pc + covered * (0.05 * avg + 0.95 * Pb)) / ref)
+    ref = 0.9 * (HAND_BESIDE * hand + (1 - HAND_BESIDE) * rest) + 0.1 * avg
+    cover = 0.05 * avg + 0.95 * (HAND_COVERS * hand + (1 - HAND_COVERS) * rest)
+    table = np.log(((1 - COVERED) * Pc + COVERED * cover) / ref)
     return PixelModel(np.clip(table, -2.5, 3.0).T)

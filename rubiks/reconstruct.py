@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import pickle
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,7 @@ from .video import Video
 
 READ_EVERY = 3  # one frame in this many is read for colors, the scramble and the solved cube
 TRACK_FIELDS = ("frame", "state", "R", "t", "layer", "theta", "evidence", "quarters", "hidden", "price")
+CALM = 1.0  # seconds the cube must be in clear view, unturned, to count as the inspection
 PAUSE = 3.0  # seconds without a turn that can be the inspection
 SOLVED = Cube().state
 LOST_FOR = 2.0  # seconds of poor match that mean the cube was lost
@@ -193,11 +195,41 @@ def save_track(track: list[Hyp], path: Path) -> None:
         pickle.dump([{k: getattr(h, k) for k in TRACK_FIELDS} for h in track], fh)
 
 
+def from_first_sight(track: list[Hyp], fps: float) -> list[Hyp] | None:
+    """A backward track without the time before the cube came into the
+    picture. None if the cube was in the middle of the solve there, which
+    means it was lost rather than not there yet."""
+    quality = match_quality(track, fps)
+    if lost_at(quality, fps) is None:
+        return track
+    n = int(LOST_FOR * fps)
+    bad = quality < 0.35
+    lost = max(i for i in range(len(bad) - n + 1) if bad[i: i + n].all()) + n
+    typical = np.percentile([h.evidence for h in track], 75)
+    # The average over the second around it lags behind: start at a clear frame.
+    clear = [i for i in range(lost, len(track)) if track[i].evidence > 0.6 * typical]
+    if not clear:
+        return None
+    seen = track[clear[0]:]
+    first_turn = next((i for i, h in enumerate(seen) if i and h.quarters), len(seen))
+    # A turn "seen" while the cube came in is only the picture settling.
+    while first_turn < CALM * fps and seen[first_turn].frame - seen[0].frame < CALM * fps / 2:
+        seen = seen[first_turn:]
+        first_turn = next((i for i, h in enumerate(seen) if i and h.quarters), len(seen))
+        if seen[0].frame - track[clear[0]].frame > CALM * fps:
+            return None
+    if first_turn < CALM * fps:
+        return None
+    # What turned on the way into the first frame is before the start.
+    return [replace(seen[0], quarters=(), hidden=False), *seen[1:]]
+
+
 def _best_of(forward: list[Hyp] | None, back: list[Hyp], fps: float) -> list[Hyp]:
     if forward:
         joined = join(forward, back, fps)
         if joined:
             return joined
+    back = from_first_sight(back, fps) or back
     quality = match_quality(back, fps)
     if lost_at(quality, fps) is None and (not forward or (back[0].state == forward[0].state).all()):
         return back if forward else from_inspection(back, fps)

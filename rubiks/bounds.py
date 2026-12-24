@@ -14,11 +14,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from .cube import FACES, SOLVED_COLORS, Cube
+from .find import find_cube
 from .fit import COLORS, fit_many, score, shrink
 from .scramble import consensus_faces, reconstruct_start
 from .track import rotated_slots
 
 WINDOWS = (4.0, 6.0, 9.0, 13.0, 18.0, 25.0)  # lengths of inspection tried, seconds
+SEARCH_EVERY = 3  # frames, when looking for the whole solved cube
+FOUND = 15.0  # evidence it must have
 AGREE = 0.75  # share of the views in the inspection that must show the same six faces
 
 
@@ -73,7 +76,7 @@ def first_view(setup, state: str, t0: float, t1: float, fps: float) -> int | Non
     """First frame in t0..t1 that shows the state clearly and is followed by
     others that do too, so a scramble that happens to share two faces with it
     is not mistaken for it."""
-    frames = [f for f in sorted(setup.poses) if t0 <= f / fps <= t1]
+    frames = [f for f in sorted(setup.faces) if t0 <= f / fps <= t1]
     fits = [_shows(state, setup.faces[f]) for f in frames]
     for i, f in enumerate(frames):
         after = fits[i: i + 5]
@@ -92,9 +95,10 @@ def _could_show(state: str, faces, misread: int = 2) -> bool:
     return wrong <= misread
 
 
-def looks_like(state: str, setup, pixels, image, R, t) -> bool:
+def looks_like(state: str, setup, pixels, image, R, t, second: int = 3) -> bool:
     """Is every sticker of the state in the picture, on at least two faces?
-    Looks at the pixels where the stickers would be; covered ones don't count."""
+    Looks at the pixels where the stickers would be; covered ones don't count.
+    ``second``: stickers to be seen on the second face."""
     L = pixels.evidence(shrink(image))
     colors = np.array([COLORS.index(c) for c in state])
     fitted = fit_many(L, [colors], [R], [t], [-1], [0.0], [0.0], [0], setup.f, setup.ref_area, n=160, iters=10)
@@ -106,19 +110,36 @@ def looks_like(state: str, setup, pixels, image, R, t) -> bool:
     clear = seen & (each.max(axis=0) > 1.0)
     right = clear & (each.argmax(axis=0) == colors)
     per_face = right.reshape(6, 9).sum(axis=1)
-    return bool((clear == right).all() and np.sort(per_face)[-2] >= 3 and per_face.max() >= 6)
+    return bool((clear == right).all() and np.sort(per_face)[-2] >= second and per_face.max() >= 6)
 
 
 def solved_view(video, setup, needed: int = 2, tries: int = 60) -> int | None:
     """Last frame with the finished cube in clear view, confirmed by another
-    within a second or so."""
+    within a second or so. Its pose is in setup.poses."""
     done = "".join(SOLVED_COLORS[f] * 9 for f in FACES)
-    frames = [f for f in sorted(setup.poses) if _could_show(done, setup.faces[f])][-tries:]
+    frames = [f for f in sorted(setup.faces) if _could_show(done, setup.faces[f])][-tries:]
     pixels = setup.colors.model()
     shown = [f for f, image in video.read(frames) if looks_like(done, setup, pixels, image, *setup.poses[f])]
-    for i in range(len(shown) - 1, needed - 2, -1):
-        if shown[i] - shown[i - needed + 1] <= 1.5 * video.fps:
-            return shown[i]
+    last = _last_confirmed(shown, needed, 1.5 * video.fps)
+    if last is not None:
+        return last
+    # No luck with the faces that could be read, so look for the whole cube.
+    # Nothing else speaks for it here, and with two layers done a cube looks
+    # solved from many sides, so two faces have to be in nearly full view.
+    state = np.array([COLORS.index(c) for c in done])
+    shown = []
+    for f, image in video.read(range(0, video.n, SEARCH_EVERY)):
+        evidence, R, t = find_cube(pixels.evidence(shrink(image)), state, setup.f, setup.ref_area)
+        if evidence > FOUND and looks_like(done, setup, pixels, image, R, t, second=7):
+            shown.append(f)
+            setup.poses[f] = (R, t)
+    return _last_confirmed(shown, needed, 1.5 * video.fps)
+
+
+def _last_confirmed(frames: list[int], needed: int, within: float) -> int | None:
+    for i in range(len(frames) - 1, needed - 2, -1):
+        if frames[i] - frames[i - needed + 1] <= within:
+            return frames[i]
     return None
 
 
