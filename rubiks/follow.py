@@ -20,12 +20,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from .cube import FACES, _NORMAL, _rotation_matrix, move_permutation
-from .fit import COLORS, fit_many, score_many, shrink
+from .fit import COLORS, IN_LAYER, MIDDLES, fit_many, score_many, shrink
 from .video import Video
 
 QUARTER = np.pi / 2
 START_TURN = 4.0  # evidence a turn must earn before it is believed
+MIDDLE = 3.0  # more than that for a turn of a middle layer, which is rarer
 HIDDEN = 13.0  # a whole turn nobody saw
+SPUN = {1: 8.0, 2: 40.0}  # more if it was the cube that went around, by quarter turns, within one frame
 JUMP = 6.0  # a layer moving more than JUMP_ANGLE between two frames
 JUMP_ANGLE = 1.0
 MOVING = 0.12  # a layer turned further than this is mid-turn
@@ -52,6 +54,22 @@ _PERM = {(k, s): move_permutation(FACES[k] + ("" if s > 0 else "'")) for k in ra
 # rotation of the cube that goes with it when the layer is what is held.
 _HIDDEN = [(((k, s),) * n, move_permutation(FACES[k] + m), _rotation_matrix(_NORMAL[FACES[k]], s * n))
            for k in range(6) for s, n, m in ((1, 1, ""), (-1, 1, "'"), (1, 2, "2"))]
+# The quarter turns of outer layers that make up a quarter turn of each layer in fit.IN_LAYER.
+_OPPOSITE = {FACES.index(a): FACES.index(b) for a, b in ("UD", "DU", "LR", "RL", "FB", "BF")}
+_QUARTERS = {(k, s): ((k, s),) for k in range(6) for s in (1, -1)}
+_QUARTERS |= {(6 + i, s): ((FACES.index(f), s), (_OPPOSITE[FACES.index(f)], -s))
+              for i, f in enumerate(MIDDLES) for s in (1, -1)}
+
+
+def turning(layer: int, k: int) -> bool:
+    """Is outer layer k (one of) what turns when ``layer`` does?"""
+    return layer >= 0 and any(k == q for q, _ in _QUARTERS[layer, 1])
+
+
+def _turned(state, quarters):
+    for q in quarters:
+        state = state[_PERM[q]]
+    return state
 
 
 @dataclass
@@ -59,7 +77,7 @@ class Hyp:
     state: np.ndarray
     R: np.ndarray
     t: np.ndarray
-    layer: int = -1
+    layer: int = -1  # row of fit.IN_LAYER
     theta: float = 0.0  # clockwise, in (-45, 45] degrees from the state
     cost: float = 0.0
     evidence: float = 0.0
@@ -75,9 +93,9 @@ class Hyp:
 def _canonical(state, layer, theta):
     q = ()
     while theta > QUARTER / 2:
-        state, theta, q = state[_PERM[layer, 1]], theta - QUARTER, q + ((layer, 1),)
+        state, theta, q = _turned(state, _QUARTERS[layer, 1]), theta - QUARTER, q + _QUARTERS[layer, 1]
     while theta <= -QUARTER / 2:
-        state, theta, q = state[_PERM[layer, -1]], theta + QUARTER, q + ((layer, -1),)
+        state, theta, q = _turned(state, _QUARTERS[layer, -1]), theta + QUARTER, q + _QUARTERS[layer, -1]
     return state, theta, q
 
 
@@ -109,10 +127,7 @@ class _Try:
 
     @property
     def state(self) -> np.ndarray:
-        state = self.parent.state
-        for q in self.done:
-            state = state[_PERM[q]]
-        return state
+        return _turned(self.parent.state, self.done)
 
 
 def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 90,
@@ -136,7 +151,7 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
             # A fast layer can snap home within one frame, either way.
             way = 1 if h.theta > 0 else -1
             jobs.append(_Try(h, R0, t0, extra=SNAP))
-            jobs.append(_Try(h, R0, t0, extra=SNAP, done=((h.layer, way),)))
+            jobs.append(_Try(h, R0, t0, extra=SNAP, done=_QUARTERS[h.layer, way]))
         if h.layer >= 0:
             jobs += [_Try(h, R0, t0, h.layer, h.theta, 0.35, held=held) for held in (0, 1)]
 
@@ -177,28 +192,28 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
     # pose just fitted to the unturned cube is off: also try the expected one.
     upset = [c for c in base_list if c.evidence < UPSET * c.parent.evidence]
     poses = [(c, c.R, c.t) for c in base_list] + [(c, *guess[id(c.parent)][1]) for c in upset[:UPSET_MOST]]
-    starts = [_Try(c.parent, R, t, k, 0.0, 1.2, START_TURN, held) for c, R, t in poses
+    starts = [_Try(c.parent, R, t, k, 0.0, 1.2, START_TURN + MIDDLE * (k >= 6), held) for c, R, t in poses
               if not c.quarters and c.cost < best + STARTS_WITHIN
-              for k in range(6) if c.parent.layer != k for held in (0, 1)]
+              for k in range(len(IN_LAYER)) if c.parent.layer != k for held in (0, 1)]
     if starts:
         allc += run(starts, 128, 8)
     if base_list:
         # ... either with the cube staying where it is or with the layer held
         # and the rest of the cube turned.
         shaken = {id(c) for c in upset}
-        cand = [(c, q, c.state[perm], R if not held else R @ T, t)
+        cand = [(c, q, c.state[perm], R if not held else R @ T, t, HIDDEN + (SPUN[len(q)] if held else 0.0))
                 for c in base_list
                 for R, t in [(c.R, c.t)] + (guess[id(c.parent)] if id(c) in shaken else [])
                 for q, perm, T in _HIDDEN for held in (0, 1)]
         e = score_many(L, [k[2] for k in cand], [k[3] for k in cand], [k[4] for k in cand],
                        [-1] * len(cand), [0.0] * len(cand), f, ref_area)
         again = []
-        for (c, q, st, R, t), ev in zip(cand, e):
-            cost = c.cost + c.evidence - ev + HIDDEN
+        for (c, q, st, R, t, price), ev in zip(cand, e):
+            cost = c.cost + c.evidence - ev + price
             if cost < best + prune:
                 allc.append(Hyp(st, R, t, -1, 0.0, cost, ev, None, None, frame, c.parent, c.quarters + q, True))
             if id(c) in shaken and cost < best + prune + REFIT_SLACK:
-                again.append((cost, len(again), c, q, st, R, t))
+                again.append((cost, len(again), c, q, st, R, t, price))
         # A turn nobody saw usually comes with a pose nobody predicted.
         again = sorted(again, key=lambda k: k[:2])[:REFIT_MOST]
         if again:
@@ -206,9 +221,10 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
             v, ev, Rn, tn, _ = fit_many(L, [k[4] for k in again], [k[5] for k in again], [k[6] for k in again],
                                         [-1] * n, [0.0] * n, [0.0] * n, [0] * n, f, ref_area, n=64, iters=6,
                                         seed=frame * 1000 + 500)
-            for j, (_, _, c, q, st, _, _) in enumerate(again):
-                allc.append(Hyp(st, Rn[j], tn[j], -1, 0.0, c.parent.cost - v[j] + HIDDEN + (SNAP if c.quarters else 0.0), ev[j],
-                                None, None, frame, c.parent, c.quarters + q, True))
+            for j, (_, _, c, q, st, _, _, price) in enumerate(again):
+                cost = c.parent.cost - v[j] + price + (SNAP if c.quarters else 0.0)
+                allc.append(Hyp(st, Rn[j], tn[j], -1, 0.0, cost, ev[j], None, None, frame, c.parent,
+                                c.quarters + q, True))
     # One entry per state, turn in progress and way of holding the cube.
     out, seen, count = [], {}, {}
     best = min(c.cost for c in allc)

@@ -139,7 +139,7 @@ def measure(video: Video, records, colors, since: float = 0.0) -> Setup:
     # unless another is clearly better.
     errors = {k: error(k) for k in trials}
     f = min(trials, key=errors.get)
-    if errors[f] > 0.92 * errors[trials[0]]:
+    if errors[f] > 0.8 * errors[trials[0]]:
         f = trials[0]
     solved = [(fr, g, pose_from_faces(g, f, (w, h))) for fr, g in pairs]
     fitting = [s for s in solved if _fits(s[2], f)]

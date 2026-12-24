@@ -73,10 +73,12 @@ def test_solved_cube_is_recognised_from_the_pixels():
 
     class Clip:
         fps = 30.0
+        n = 0
 
         def read(self, frames):
             for f in frames:
-                state = np.array([COLORS.index(c) for c in Cube().apply(states[f]).state])
+                near_f = min(states, key=lambda s: abs(s - f))
+                state = np.array([COLORS.index(c) for c in Cube().apply(states[near_f]).state])
                 yield f, cv2.resize(draw(state, R, t), None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
 
     def setup(frames):
@@ -86,6 +88,12 @@ def test_solved_cube_is_recognised_from_the_pixels():
 
     assert solved_view(Clip(), setup(states)) == 330
     assert solved_view(Clip(), setup([310, 340])) is None
+    # Where no face could be read, the whole cube is still found.
+    clip, blind = Clip(), setup([])
+    clip.n = 345
+    assert 315 <= solved_view(clip, blind) <= 335
+    R1, t1 = blind.poses[solved_view(clip, blind)]
+    assert np.allclose(R1, R, atol=0.05) and np.allclose(t1[:2], t[:2], atol=0.2)
 
 
 def _track(moves, wait=20):

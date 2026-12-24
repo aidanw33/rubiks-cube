@@ -14,12 +14,11 @@ from dataclasses import replace
 
 import numpy as np
 
-from .cube import FACES
 from .fit import fit_many, score_many, shrink
 from .follow import _PERM as PERM
-from .follow import SETTLE, Hyp, follow
+from .follow import _OPPOSITE as OPPOSITE
+from .follow import SETTLE, Hyp, follow, turning
 
-OPPOSITE = {FACES.index(a): FACES.index(b) for a, b in ("UD", "DU", "LR", "RL", "FB", "BF")}
 WEAK = 0.7  # of the usual evidence, averaged over WINDOW frames
 CLEAR = 0.85
 WINDOW = 15
@@ -129,6 +128,8 @@ def _undone(track: list[Hyp], i: int):
         return None
     k, sign = track[i].quarters[0]
     for j in range(i + 1, len(track)):
+        if track[j].layer >= 6 and turning(track[j].layer, k):
+            return None
         for layer, s in track[j].quarters:
             if layer == k:
                 return (k, sign, i, j) if s == -sign and len(track[j].quarters) == 1 else None
