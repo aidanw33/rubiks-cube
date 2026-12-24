@@ -11,7 +11,7 @@ from .cube import Cube, is_rotation, parse_move
 from .solvefile import SolveFile
 
 FASTEST_TURN = 0.03  # seconds; even a flick takes a frame or two
-MAX_RATE = 12.0  # turns per second, over any RATE_WINDOW turns
+MAX_RATE = 16.0  # turns per second over any RATE_WINDOW turns; practised algorithms reach 12-15
 RATE_WINDOW = 5
 _AXIS = {"U": "y", "D": "y", "R": "x", "L": "x", "F": "z", "B": "z"}
 

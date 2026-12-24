@@ -121,3 +121,28 @@ def test_turns_that_undo_themselves_unseen_are_dropped():
     assert _drop_unseen_pairs([list(g) for g in seen_slow], {30}) == []
     too_fast = [[r, 1, 5, 5], [d, 1, 10, 10], [d, -1, 14, 14]]
     assert _drop_unseen_pairs(too_fast, set()) == [[r, 1, 5, 5]]
+
+
+def test_cube_is_picked_up_again_after_a_cut():
+    from rubiks.follow import FIND_WITHIN, LOST_FOR, Hyp, _Lost
+
+    state = np.repeat(np.arange(6), 9)
+    lost = _Lost()
+    hyps = []
+    for frame in range(FIND_WITHIN + 60):
+        hyps = [Hyp(state, np.eye(3), np.zeros(3), frame=frame, evidence=25.0, cost=-25.0 * frame)]
+        lost.saw(hyps)
+    pose = (np.diag([1.0, -1.0, -1.0]), np.ones(3))
+    assert lost.found(hyps, pose, frame, 1) == []  # never lost, nothing to find
+    seen = frame
+    for frame in range(seen + 1, seen + 1 + LOST_FOR):
+        hyps = [Hyp(state[::-1], np.eye(3), np.zeros(3), frame=frame, evidence=-2.0, cost=hyps[0].cost + 2)]
+        lost.saw(hyps)
+    again, = lost.found(hyps, pose, frame, 1)
+    assert (again.state == state).all() and again.frame == frame
+    assert np.allclose(again.R, pose[0]) and again.cost > hyps[0].cost - 60
+    steps = 0
+    while again.frame > seen:  # one entry per frame in between, none of them a turn
+        assert not again.quarters
+        again, steps = again.parent, steps + 1
+    assert steps == LOST_FOR

@@ -21,6 +21,7 @@ import numpy as np
 
 from .cube import FACES, _NORMAL, _rotation_matrix, move_permutation
 from .fit import COLORS, fit_many, score_many, shrink
+from .video import Video
 
 QUARTER = np.pi / 2
 START_TURN = 4.0  # evidence a turn must earn before it is believed
@@ -29,10 +30,22 @@ JUMP = 6.0  # a layer moving more than JUMP_ANGLE between two frames
 JUMP_ANGLE = 1.0
 MOVING = 0.12  # a layer turned further than this is mid-turn
 STARTS_WITHIN = 20.0  # only cubes this close to the best one start turns
+UPSET = 0.85  # evidence below this share of the last frame's: something moved fast
+UPSET_MOST = 12  # explanations given extra tries then
+REFIT_SLACK = 25.0
+REFIT_MOST = 160
+SNAP = 3.0  # a layer going from mid-turn to aligned between two frames
+PER_STATE = 4  # explanations kept with the same cube, so others get a place too
 LEADERS = 25  # explanations fitted with full care
 LEARN_EVERY = 300  # frames between updates of the color model
+LEARN_FIRST = (60, 100, 150, 220)  # sooner at the start, when it knows least
 LEARN_STEP = 6  # one frame in this many is learned from
 SAME_HOLD = 1 + 2 * np.cos(0.6)  # trace of the rotation between two poses 0.6 rad apart
+SOLVED_FOR = 45  # frames of a solved cube after which the solve is over
+LOST = 10.0  # evidence below this for LOST_FOR frames: the cube is not where it is thought to be
+LOST_FOR = 4
+FIND_WITHIN = 45  # frames after such a stretch in which the cube may be picked up again
+FOUND = 12.0  # evidence it takes to believe it was picked up again unturned
 SETTLE = 0.35  # a layer this close to aligned may count as at rest
 _PERM = {(k, s): move_permutation(FACES[k] + ("" if s > 0 else "'")) for k in range(6) for s in (1, -1)}
 # Every completed turn: its quarter turns, its facelet permutation, and the
@@ -55,6 +68,8 @@ class Hyp:
     frame: int = -1
     parent: "Hyp | None" = None
     quarters: tuple = ()  # (layer, +1 or -1) quarter turns passed on this step
+    hidden: bool = False  # those turns were out of sight and known only by their result
+    price: float = 0.0  # cost of this step beyond the evidence: turns begun, jumps
 
 
 def _canonical(state, layer, theta):
@@ -78,8 +93,30 @@ def _small_power(R, p):
     return cv2.Rodrigues(cv2.Rodrigues(R)[0] * p)[0]
 
 
+@dataclass
+class _Try:
+    """One explanation of the next frame, to be fitted to it."""
+
+    parent: Hyp
+    R: np.ndarray
+    t: np.ndarray
+    layer: int = -1
+    theta: float = 0.0
+    spread: float = 0.0  # how far theta may move
+    extra: float = 0.0  # cost on top of the evidence
+    held: int = 0  # 1: the layer stays put and the rest of the cube turns
+    done: tuple = ()  # quarter turns finished on the way to this frame
+
+    @property
+    def state(self) -> np.ndarray:
+        state = self.parent.state
+        for q in self.done:
+            state = state[_PERM[q]]
+        return state
+
+
 def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 90,
-         prune: float = 45.0, reacquire=()) -> list[Hyp]:
+         prune: float = 45.0) -> list[Hyp]:
     """All hypotheses for the next frame, best first."""
     # Where each cube is expected: carrying on moving, or staying put.
     guesses = []
@@ -90,119 +127,220 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
     twice = [h for h in hyps for _ in (0, 1)]
     e = score_many(L, [h.state for h in twice], [g[0] for g in guesses], [g[1] for g in guesses],
                    [h.layer for h in twice], [h.theta for h in twice], f, ref_area)
-    jobs = []  # (parent, R0, t0, layer, theta0, spread, extra cost, layer held)
+    jobs: list[_Try] = []
     for i, h in enumerate(hyps):
         R0, t0 = guesses[2 * i + int(e[2 * i + 1] > e[2 * i])]
         if h.layer < 0 or abs(h.theta) < SETTLE:
-            jobs.append((h, R0, t0, -1, 0.0, 0.0, 0.0, 0))
+            jobs.append(_Try(h, R0, t0))
+        elif h.layer >= 0:
+            # A fast layer can snap home within one frame, either way.
+            way = 1 if h.theta > 0 else -1
+            jobs.append(_Try(h, R0, t0, extra=SNAP))
+            jobs.append(_Try(h, R0, t0, extra=SNAP, done=((h.layer, way),)))
         if h.layer >= 0:
-            jobs += [(h, R0, t0, h.layer, h.theta, 0.35, 0.0, held) for held in (0, 1)]
-    # Lost cube: also try poses read directly from the frame.
-    for R0, t0 in reacquire:
-        for h in hyps[:3]:
-            jobs.append((h, R0, t0, -1, 0.0, 0.0, 8.0, 0))
+            jobs += [_Try(h, R0, t0, h.layer, h.theta, 0.35, held=held) for held in (0, 1)]
 
-    def run(jobs, n, iters):
+    def run(tries: list[_Try], n: int, iters: int) -> list[Hyp]:
         v, e, Rn, tn, th = fit_many(
-            L, [j[0].state for j in jobs], [j[1] for j in jobs], [j[2] for j in jobs],
-            [j[3] for j in jobs], [j[4] for j in jobs], [j[5] for j in jobs],
-            [j[7] for j in jobs], f, ref_area, n=n, iters=iters, seed=frame * 1000)
+            L, [j.state for j in tries], [j.R for j in tries], [j.t for j in tries],
+            [j.layer for j in tries], [j.theta for j in tries], [j.spread for j in tries],
+            [j.held for j in tries], f, ref_area, n=n, iters=iters, seed=frame * 1000)
         out = []
-        for i, (h, _, _, layer, _, _, extra, _) in enumerate(jobs):
-            state, theta, q = (h.state, 0.0, ()) if layer < 0 else _canonical(h.state, layer, th[i])
-            jump = JUMP if layer >= 0 and abs(th[i] - (h.theta if h.layer == layer else 0.0)) > JUMP_ANGLE else 0.0
-            c = h.cost - v[i] + extra + jump
-            out.append(Hyp(state, Rn[i], tn[i], layer, theta, c, e[i], None, None, frame, h, q))
+        for i, j in enumerate(tries):
+            h, state, theta, q, jump = j.parent, j.state, 0.0, j.done, 0.0
+            if j.layer >= 0:
+                state, theta, q = _canonical(h.state, j.layer, th[i])
+                if abs(th[i] - (h.theta if h.layer == j.layer else 0.0)) > JUMP_ANGLE:
+                    jump = JUMP
+            out.append(Hyp(state, Rn[i], tn[i], j.layer, theta, h.cost - v[i] + j.extra + jump, e[i],
+                           None, None, frame, h, q))
         return out
 
     # The leaders get a careful fit; the many long shots a quick one.
+    guess = {id(h): guesses[2 * i: 2 * i + 2] for i, h in enumerate(hyps)}
     lead = {id(h) for h in hyps[:LEADERS]}
-    allc = run([j for j in jobs if id(j[0]) in lead], 96, 8)
-    rest = [j for j in jobs if id(j[0]) not in lead]
+    allc = run([j for j in jobs if id(j.parent) in lead], 96, 8)
+    rest = [j for j in jobs if id(j.parent) not in lead]
     if rest:
         allc += run(rest, 40, 5)
     # From the best aligned fit of each parent, a layer may start turning, or
     # may have finished a turn the camera could not see (under a hand, or on
     # the far side), which costs more.
-    base: dict[int, Hyp] = {}
+    base: dict[tuple, Hyp] = {}
     for c in allc:
-        if c.layer < 0 and (id(c.parent) not in base or c.cost < base[id(c.parent)].cost):
-            base[id(c.parent)] = c
+        key = (id(c.parent), c.quarters)
+        if c.layer < 0 and (key not in base or c.cost < base[key].cost):
+            base[key] = c
     best = min(c.cost for c in allc)
     base_list = [c for c in base.values() if c.cost < best + prune]
-    starts = [(c.parent, c.R, c.t, k, 0.0, 1.2, START_TURN, held) for c in base_list
-              if c.cost < best + STARTS_WITHIN for k in range(6) if c.parent.layer != k for held in (0, 1)]
+    # Where the picture suddenly fits worse, something turned fast, and the
+    # pose just fitted to the unturned cube is off: also try the expected one.
+    upset = [c for c in base_list if c.evidence < UPSET * c.parent.evidence]
+    poses = [(c, c.R, c.t) for c in base_list] + [(c, *guess[id(c.parent)][1]) for c in upset[:UPSET_MOST]]
+    starts = [_Try(c.parent, R, t, k, 0.0, 1.2, START_TURN, held) for c, R, t in poses
+              if not c.quarters and c.cost < best + STARTS_WITHIN
+              for k in range(6) if c.parent.layer != k for held in (0, 1)]
     if starts:
         allc += run(starts, 128, 8)
     if base_list:
         # ... either with the cube staying where it is or with the layer held
         # and the rest of the cube turned.
-        cand = [(c, q, c.state[perm], c.R if not held else c.R @ T)
-                for c in base_list for q, perm, T in _HIDDEN for held in (0, 1)]
-        e = score_many(L, [k[2] for k in cand], [k[3] for k in cand], [k[0].t for k in cand],
+        shaken = {id(c) for c in upset}
+        cand = [(c, q, c.state[perm], R if not held else R @ T, t)
+                for c in base_list
+                for R, t in [(c.R, c.t)] + (guess[id(c.parent)] if id(c) in shaken else [])
+                for q, perm, T in _HIDDEN for held in (0, 1)]
+        e = score_many(L, [k[2] for k in cand], [k[3] for k in cand], [k[4] for k in cand],
                        [-1] * len(cand), [0.0] * len(cand), f, ref_area)
-        for (c, q, st, R), ev in zip(cand, e):
+        again = []
+        for (c, q, st, R, t), ev in zip(cand, e):
             cost = c.cost + c.evidence - ev + HIDDEN
             if cost < best + prune:
-                allc.append(Hyp(st, R, c.t, -1, 0.0, cost, ev, None, None, frame, c.parent, q))
+                allc.append(Hyp(st, R, t, -1, 0.0, cost, ev, None, None, frame, c.parent, c.quarters + q, True))
+            if id(c) in shaken and cost < best + prune + REFIT_SLACK:
+                again.append((cost, len(again), c, q, st, R, t))
+        # A turn nobody saw usually comes with a pose nobody predicted.
+        again = sorted(again, key=lambda k: k[:2])[:REFIT_MOST]
+        if again:
+            n = len(again)
+            v, ev, Rn, tn, _ = fit_many(L, [k[4] for k in again], [k[5] for k in again], [k[6] for k in again],
+                                        [-1] * n, [0.0] * n, [0.0] * n, [0] * n, f, ref_area, n=64, iters=6,
+                                        seed=frame * 1000 + 500)
+            for j, (_, _, c, q, st, _, _) in enumerate(again):
+                allc.append(Hyp(st, Rn[j], tn[j], -1, 0.0, c.parent.cost - v[j] + HIDDEN + (SNAP if c.quarters else 0.0), ev[j],
+                                None, None, frame, c.parent, c.quarters + q, True))
     # One entry per state, turn in progress and way of holding the cube.
-    out, seen = [], {}
+    out, seen, count = [], {}, {}
     best = min(c.cost for c in allc)
     for c in sorted(allc, key=lambda c: c.cost):
         if c.cost > best + prune or len(out) >= beam:
             break
         key = (c.state.tobytes(), (c.layer, c.theta > 0) if abs(c.theta) > MOVING else None)
+        same = c.state.tobytes()
+        if count.get(same, 0) >= PER_STATE:
+            continue
         held = seen.setdefault(key, [])
         if any(np.vdot(c.R, R) > SAME_HOLD for R in held):
             continue
         held.append(c.R)
-        if c.parent is not None and c.parent.frame == frame - 1:
+        count[same] = count.get(same, 0) + 1
+        c.price = c.cost - c.parent.cost + c.evidence
+        if c.parent is not None and abs(c.parent.frame - frame) == 1:
             c.vR = c.R @ c.parent.R.T
             c.vt = c.t - c.parent.t
         out.append(c)
     return out
 
 
-def follow(video, setup, state: str, first: int, last: int | None = None, progress=None,
-           beam: int = 90) -> list[Hyp]:
+def follow(video: Video, setup, state, first: int, last: int | None = None, progress=None, beam: int = 90,
+           start: Hyp | None = None, goal: Hyp | None = None, learn: bool = True, prune: float = 45.0) -> list[Hyp]:
     """Track the cube from ``first`` (a frame with a pose in setup.poses) to
-    ``last``. Returns one Hyp per frame: the best explanation of the whole
-    stretch, not the best guess of each frame on its own."""
-    import cv2
+    ``last``, forward or, when ``last`` is the earlier one, backward in time.
+    Returns one Hyp per frame in the video's order: the best explanation of
+    the whole stretch, not the best guess of each frame on its own. Going
+    forward it stops once the cube has been solved for a moment.
 
-    cap = cv2.VideoCapture(str(video))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, first)
-    colors = np.array([COLORS.index(c) for c in state])
-    hyps = [Hyp(colors, *setup.poses[first], frame=first - 1)]
+    ``start`` takes the pose from a track instead. With ``goal``, only
+    explanations that arrive at that cube, held that way, count: the result
+    is empty if there are none."""
+    back = last is not None and last < first
+    way = -1 if back else 1
+    colors = np.array([COLORS.index(c) for c in state]) if isinstance(state, str) else state
+    pose = (start.R, start.t) if start else setup.poses[first]
+    hyps = [Hyp(colors, *pose, frame=first - way)]
     pixels = setup.colors.model()
     recent: dict[int, np.ndarray] = {}  # frames to learn colors from
-    frame = first
-    while last is None or frame <= last:
-        ok, image = cap.read()
-        if not ok:
-            break
-        small = shrink(image)
-        hyps = step(hyps, pixels.evidence(small), frame, setup.f, setup.ref_area, beam=beam)
-        if frame % LEARN_STEP == 0:
+    if back:
+        images = video.read_back(first, last, shrink)
+    else:
+        images = ((i, shrink(im)) for i, im in video.read(range(first, video.n if last is None else last + 1)))
+    solved_for = 0
+    lost = _Lost()
+    for count, (frame, small) in enumerate(images, 1):
+        if frame in setup.poses:
+            hyps = hyps + lost.found(hyps, setup.poses[frame], frame - way, way)
+        hyps = step(hyps, pixels.evidence(small), frame, setup.f, setup.ref_area, beam=beam, prune=prune)
+        lost.saw(hyps)
+        if learn and count % LEARN_STEP == 0:
             recent[frame] = small
-        if frame % LEARN_EVERY == 0:
-            _learn(setup, pixels, hyps[0], recent, frame - 30)
+        if learn and (count % LEARN_EVERY == 0 or count in LEARN_FIRST):
+            _learn(setup, pixels, hyps[0], recent, lambda f: (frame - f) * way >= 30)
             pixels = setup.colors.model()
-            if progress:
-                progress(f"followed to frame {frame}, match {hyps[0].evidence:.0f}, "
-                         f"{len(hyps)} explanations in play")
-        frame += 1
-    cap.release()
-    return path(hyps[0])[1:]
+            if progress and count % LEARN_EVERY == 0:
+                progress(f"followed {'back ' if back else ''}to {frame / video.fps:.0f}s, "
+                         f"match {hyps[0].evidence:.0f}")
+        solved_for = solved_for + 1 if _is_solved(hyps[0].state) and abs(hyps[0].theta) < SETTLE else 0
+        if not back and goal is None and solved_for >= SOLVED_FOR and not _is_solved(colors):
+            break
+    if goal is not None:
+        hyps = [h for h in hyps if (h.state == goal.state).all() and np.vdot(h.R, goal.R) > SAME_HOLD
+                and abs(h.theta) < SETTLE]
+        if not hyps:
+            return []
+    track = path(hyps[0])[1:]
+    return in_reverse(track) if back else track
 
 
-def _learn(setup, pixels, best: Hyp, recent: dict, until: int) -> None:
-    """Add the frames up to ``until`` to the color model, where the track is
-    beyond doubt: the picture backs it as well as in the best stretches."""
+class _Lost:
+    """Remembers the cube from before it went out of sight or jumped (a cut in
+    the video), so that it can be picked up again where a face reading shows
+    it, as it was."""
+
+    def __init__(self):
+        self.good: list[Hyp] = []
+        self.bad = 0  # frames in a row without a fit
+        self.since = FIND_WITHIN + 1  # frames since such a stretch
+
+    def saw(self, hyps: list[Hyp]) -> None:
+        self.bad = self.bad + 1 if hyps[0].evidence < LOST else 0
+        self.since = 0 if self.bad >= LOST_FOR else self.since + 1
+        if self.bad == 0 and self.since > FIND_WITHIN:
+            self.good = [h for h in hyps[:20] if abs(h.theta) < SETTLE]
+
+    def found(self, hyps: list[Hyp], pose, frame: int, way: int) -> list[Hyp]:
+        """Explanations up to ``frame`` in which nothing turned meanwhile."""
+        if self.since > FIND_WITHIN:
+            return []
+        out, seen = [], set()
+        for h in self.good:
+            if h.state.tobytes() in seen or len(out) == 3 or h.frame == frame:
+                continue
+            seen.add(h.state.tobytes())
+            cost = min(h.cost, hyps[0].cost) + FOUND + h.cost - self.good[0].cost
+            for f in range(h.frame + way, frame + way, way):
+                R, t = pose if f == frame else (h.R, h.t)
+                h = Hyp(h.state, R, t, frame=f, parent=h, cost=cost)
+            out.append(h)
+        return out
+
+
+def _is_solved(state: np.ndarray) -> bool:
+    faces = state.reshape(6, 9)
+    return bool((faces == faces[:, :1]).all())
+
+
+def in_reverse(track: list[Hyp]) -> list[Hyp]:
+    """A track made backward in time, as if it had been made forward: every
+    turn is undone, and belongs to the frame after it instead of before."""
+    out = []
+    for i in range(len(track) - 1, -1, -1):
+        # Going from the video's frame before to this one undoes what the
+        # backward track did between them.
+        later = track[i + 1] if i + 1 < len(track) else None
+        q = tuple((k, -s) for k, s in reversed(later.quarters)) if later else ()
+        h = track[i]
+        out.append(Hyp(h.state, h.R, h.t, h.layer, h.theta, h.cost, h.evidence, frame=h.frame,
+                       quarters=q, hidden=bool(later and later.hidden), price=h.price))
+    return out
+
+
+def _learn(setup, pixels, best: Hyp, recent: dict, ready) -> None:
+    """Add the frames that are ``ready`` to the color model, where the track
+    is beyond doubt: the picture backs it as well as in the best stretches."""
     track = path(best)[1:]
     good = 0.75 * np.percentile([h.evidence for h in track], 80)
     at = {h.frame: h for h in track}
-    for f in [f for f in recent if f <= until]:
+    for f in [f for f in recent if ready(f)]:
         small, h = recent.pop(f), at.get(f)
         if h is not None and h.evidence > good:
             setup.colors.add(small, pixels.table, h.state, h.R, h.t, h.layer, h.theta, setup.f)

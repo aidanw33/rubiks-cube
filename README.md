@@ -22,16 +22,19 @@ processes), `--beam N` (lower is faster, higher follows the cube better),
 
 What the video needs:
 
-- **Show all six faces before the first turn** (inspection). The scramble
-  is read from those views; without them the command stops with an error.
-- **End on the solved cube** if you can. It isn't used to work out the moves;
-  it is a check that they were right.
+- **All six faces shown before the first turn** (inspection), **or the
+  solved cube held still for a second at the end**. Both is best: if the
+  tracker loses the cube on the way from the scramble, it also follows it back
+  from the solved cube and joins the two where they agree.
+- No trimming needed. It finds the inspection itself, so the video may show the
+  cube being scrambled first, and it stops once the cube is solved.
+- Any ordinary phone setting: 30 or 60 fps, 720p to 4K, either way up.
 - Good light, and the cube filling a good part of the frame.
 - The camera facing you. If it looks over your shoulder instead, add
   `--camera-behind` so the moves are named from your side of the cube.
 
-Run time on a laptop is roughly 1–2 minutes to read the scramble plus about
-5 minutes of tracking per minute of video. Running the same video again
+Run time on a laptop is roughly 1 minute of reading plus 6–9 minutes of
+tracking per minute of video. Running the same video again
 reuses the cached frame readings.
 
 How it works: a sparse vision pass reads the scramble, the cube's size and
@@ -43,6 +46,10 @@ scores that against the pixels (`rubiks/fit.py`, `rubiks/follow.py`). A state
 can only change by a legal layer turn, so every move follows from the one
 before it. Turning the whole cube is seen directly as a change in how it is
 held, and is written as an x, y or z move (`rubiks/handheld.py`).
+
+Stretches where the picture backs the track only weakly are followed a second
+time with the colors learned from the whole video, and corrected if that fits
+clearly better (`rubiks/refine.py`).
 
 Nothing is computed to fill a gap. If the cube is lost, the solve file stops
 there and says so in its notes. `rubiks/continuity.py` then checks the result:
@@ -59,11 +66,14 @@ faster than a hand could make it.
 | `rubiks/vision/` | Sticker detection, grid fitting, color calibration, video reader |
 | `rubiks/__main__.py` | `python -m rubiks VIDEO`: the whole pipeline, video to solve file and replay |
 | `rubiks/reconstruct.py` | Orchestration: scramble, tracking, solve-file assembly |
+| `rubiks/video.py` | Reads any video as 30 fps at a working size |
+| `rubiks/bounds.py` | Finds the inspection and the solved cube in the video |
 | `rubiks/frames.py` | Parallel, cached vision pass |
 | `rubiks/track.py` | Steady runs of face readings, used to read the scramble |
 | `rubiks/camera.py` | Camera focal length, cube size and first pose from clear faces |
 | `rubiks/fit.py` | Scores a 3D cube against a frame's pixels and refines its pose |
 | `rubiks/follow.py` | Follows the cube through every frame: pose, turning layer and state |
+| `rubiks/refine.py` | Follows the hard stretches a second time with everything learned from the video |
 | `rubiks/handheld.py` | Turns the track into moves as held, with x/y/z rotations |
 | `rubiks/continuity.py` | Checks that the moves are continuous and physically possible |
 | `scripts/read_video.py` | Run the reader on a video and write debug output |

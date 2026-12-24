@@ -13,7 +13,7 @@ from .cube import FACES, _BASE, _NORMAL, _rotation_matrix, format_move, move_per
 from .follow import Hyp
 
 _OPPOSITE = {"U": "D", "D": "U", "L": "R", "R": "L", "F": "B", "B": "F"}
-TOO_BRIEF = 8  # frames in which nobody turns a layer and turns it back
+TOO_BRIEF = 12  # frames in which nobody turns a layer and turns it back
 SAME_REGRIP = 20  # frames between rotations that count as one movement
 ALIGNED = 0.25  # radians: a layer this close to square is not mid-turn
 
@@ -32,7 +32,7 @@ def turns(track: list[Hyp], max_pause: int = 2) -> list[Event]:
     """Face turns (fixed frame) of a track. A layer that wavers around the
     halfway point and goes back is no turn; two quarters without a pause in
     between are one half turn."""
-    unseen = {i for i, h in enumerate(track) if h.quarters and (h.layer < 0 or len(h.quarters) > 1)}
+    unseen = {i for i, h in enumerate(track) if h.hidden or len(h.quarters) > 1}
     quarters = [(i, k, s) for i, h in enumerate(track) for k, s in h.quarters]
     groups: list[list] = []  # [layer, net quarters, first index, last index]
     for i, k, s in quarters:
@@ -212,6 +212,19 @@ def rename(move: str, o: np.ndarray) -> str:
     return _FACE_OF_NORMAL[n] + move[1:]
 
 
+def _join_doubles(events: list[Event], pause: float = 8) -> list[Event]:
+    """Two quarter turns of a layer in a row, without letting go, are a half turn."""
+    out: list[Event] = []
+    for e in events:
+        last = out[-1] if out else None
+        if (last and last.move == e.move and e.move[0] in FACES and not e.move.endswith("2")
+                and e.f0 - last.f1 <= pause):
+            out[-1] = Event(e.move[0] + "2", last.f0, e.f1, (last.seen + e.seen) / 2)
+        else:
+            out.append(e)
+    return out
+
+
 def as_held(track: list[Hyp], events: list[Event], solver_faces_camera: bool = True):
     """(start orientation, events with rotations, turns renamed)."""
     R = np.array([h.R for h in track])
@@ -245,4 +258,4 @@ def as_held(track: list[Hyp], events: list[Event], solver_faces_camera: bool = T
         regrip((e.f0 + e.f1) / 2, e.f0)
         out.append(Event(rename(e.move, ORIENTATIONS[cur]), e.f0, e.f1, e.seen))
     regrip(10**9, int(frames[-1]))
-    return ORIENTATIONS[hold[0]], out
+    return ORIENTATIONS[hold[0]], _join_doubles(out)

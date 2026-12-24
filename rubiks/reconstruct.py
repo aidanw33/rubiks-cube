@@ -1,55 +1,48 @@
 """Video in, solve file out: the whole reconstruction, with no manual steps.
 
-1. Read faces in the inspection frames (all sides are shown there) and in a
-   sample of the rest, for the scramble and the video's own colors.
-2. Follow the cube frame by frame from the scramble (:mod:`rubiks.follow`).
-3. Turn the track into moves as the solver made them, with x/y/z rotations
+1. Read faces in a sample of the frames, for the scramble, the solved cube at
+   the end and the video's own colors (:mod:`rubiks.bounds`).
+2. Follow the cube frame by frame from the scramble until it is solved
+   (:mod:`rubiks.follow`). If that loses the cube, or the scramble was never
+   shown, follow it backward from the solved cube too.
+3. Look again at the hard stretches with what was learned (:mod:`rubiks.refine`).
+4. Turn the track into moves as the solver made them, with x/y/z rotations
    (:mod:`rubiks.handheld`).
-4. Check that every move leads to the next (:mod:`rubiks.continuity`).
+5. Check that every move leads to the next (:mod:`rubiks.continuity`).
 
 Nothing is filled in. If the cube is lost, the file ends there and says so.
 """
 
 from __future__ import annotations
 
+import pickle
 import time
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
-from .camera import measure
+from .bounds import find_scramble, first_view, solved_view
+from .camera import choose_colors, measure
 from .continuity import check_continuity
 from .cube import Cube
 from .fit import COLORS
-from .follow import Hyp, follow
-from .frames import cached_frames, calibrate_colors, video_info
+from .follow import SAME_HOLD, SETTLE, Hyp, _is_solved, follow
+from .frames import cached_frames
 from .handheld import as_held, permutation, turns
 from .observe import build_segments
-from .scramble import reconstruct_start
+from .refine import drop_needless_turns, refine
 from .solvefile import Move, Phase, SolveFile
+from .video import Video
 
-INSPECTION = 30.0  # seconds searched for the scramble
+READ_EVERY = 3  # one frame in this many is read for colors, the scramble and the solved cube
+TRACK_FIELDS = ("frame", "state", "R", "t", "layer", "theta", "evidence", "quarters", "hidden", "price")
+PAUSE = 3.0  # seconds without a turn that can be the inspection
+SOLVED = Cube().state
 LOST_FOR = 2.0  # seconds of poor match that mean the cube was lost
 
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
-
-
-def find_start(segments, t_max: float):
-    """The scramble, read from the inspection views. Tries several lengths of
-    inspection and keeps the state most of them agree on."""
-    votes: Counter = Counter()
-    score_of = {}
-    for t in np.arange(3.0, t_max + 0.01, 1.0):
-        state, score = reconstruct_start(segments, float(t))
-        if state:
-            votes[state] += 1
-            score_of[state] = max(score, score_of.get(state, 0))
-    if not votes:
-        return None
-    return max(votes, key=lambda s: (votes[s], score_of[s]))
 
 
 def match_quality(track: list[Hyp], fps: float) -> np.ndarray:
@@ -72,7 +65,8 @@ def lost_at(quality: np.ndarray, fps: float, level: float = 0.35) -> int | None:
     return None
 
 
-def build_solve(track: list[Hyp], fps: float, source: dict, solver_faces_camera: bool = True) -> SolveFile:
+def build_solve(track: list[Hyp], fps: float, source: dict, solver_faces_camera: bool = True,
+                stride: int = 1) -> SolveFile:
     """Solve file from a track."""
     quality = match_quality(track, fps)
     cut = lost_at(quality, fps)
@@ -84,7 +78,7 @@ def build_solve(track: list[Hyp], fps: float, source: dict, solver_faces_camera:
         notes.append(f"The cube was lost at {track[cut].frame / fps:.1f}s, so the file stops there.")
         track, quality = track[:cut], quality[:cut]
     q_at = {h.frame: q for h, q in zip(track, quality)}
-    hidden = {h.frame for h in track if len(h.quarters) and h.layer < 0}
+    hidden = {h.frame for h in track if h.hidden}
 
     fixed = turns(track)
     for e in fixed:
@@ -95,7 +89,7 @@ def build_solve(track: list[Hyp], fps: float, source: dict, solver_faces_camera:
     state = "".join(COLORS[c] for c in track[0].state)
     hold, events = as_held(track, fixed, solver_faces_camera)
     held = "".join(np.array(list(state))[permutation(hold)])
-    moves = [Move(e.move, round(e.f0 / fps, 3), int(round(e.f0)), round(e.seen, 2), "tracked",
+    moves = [Move(e.move, round(e.f0 / fps, 3), int(round(e.f0 * stride)), round(e.seen, 2), "tracked",
                   round((e.f1 - e.f0) / fps, 3)) for e in events]
     sf = SolveFile(start_state=held, moves=moves, source=source)
     sf.fill_states()
@@ -111,29 +105,79 @@ def build_solve(track: list[Hyp], fps: float, source: dict, solver_faces_camera:
     return sf
 
 
+def is_whole(track: list[Hyp], fps: float) -> bool:
+    """Was the cube followed all the way to solved?"""
+    return lost_at(match_quality(track, fps), fps) is None and _is_solved(track[-1].state)
+
+
+def join(forward: list[Hyp], backward: list[Hyp], fps: float) -> list[Hyp] | None:
+    """One track from two that lose the cube at different times: forward up to
+    a frame where both agree on the cube and how it is held, backward from
+    there. None if they never agree."""
+    behind = {h.frame: i for i, h in enumerate(backward)}
+    meet = [(i, behind[h.frame]) for i, h in enumerate(forward) if h.frame in behind]
+    meet = [(i, j) for i, j in meet
+            if (forward[i].state == backward[j].state).all() and np.vdot(forward[i].R, backward[j].R) > SAME_HOLD
+            and abs(forward[i].theta) < SETTLE and abs(backward[j].theta) < SETTLE]
+    if not meet:
+        return None
+    before = np.cumsum([h.evidence for h in forward])
+    after = np.cumsum([h.evidence for h in backward][::-1])[::-1]
+    i, j = max(meet, key=lambda m: before[m[0]] + after[m[1]])
+    joined = forward[: i + 1] + backward[j + 1:]
+    return joined if lost_at(match_quality(joined, fps), fps) is None else None
+
+
+def from_inspection(track: list[Hyp], fps: float) -> list[Hyp]:
+    """Drop what comes before the solve, such as the scrambling, when the
+    inspection could not be read: it is the longest wait without a turn."""
+    turned = [i for i, h in enumerate(track) if h.quarters]
+    edges = [0, *turned]
+    waits = [(b - a, a) for a, b in zip(edges, edges[1:])]
+    if not waits or max(waits)[0] < PAUSE * fps:
+        return track
+    longest = max(w for w, _ in waits)
+    # Of equally long waits, the first: beginners stop to think later on too.
+    at = next(a for w, a in waits if w >= 0.9 * longest)
+    return track[at + 1:] if at else track
+
+
 def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: int = 90,
                 solver_faces_camera: bool = True) -> SolveFile:
-    video, out_dir = Path(video), Path(out_dir)
+    path, out_dir = Path(video), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    n, fps = video_info(video)
-    t_max = min(INSPECTION, max(3.0, n / fps / 3))
-    dense = int(t_max * fps)
-    wanted = sorted(set(range(0, dense, 2)) | set(range(dense, n, 12)))
-    log(f"reading {video.name}: {len(wanted)} of {n} frames for colors and the scramble")
-    records, fps = cached_frames(video, out_dir / "frames.pkl", wanted, workers=workers, progress=log)
-    colors = calibrate_colors(records)
-    start = find_start(build_segments([r for r in records if r[0] < dense], colors), t_max)
-    if start is None:
-        raise RuntimeError("could not read all six faces during inspection; show every face "
-                           "to the camera before the first turn")
-    log(f"scramble: {start}")
-    setup = measure(video, records, colors)
-    first = min(setup.poses)
-    if first > dense:
-        raise RuntimeError("the cube was not seen clearly during inspection")
-    log(f"following the cube from {first / fps:.1f}s")
-    track = follow(video, setup, start, first, progress=log, beam=beam)
-    sf = build_solve(track, fps, {"video": video.name, "fps": fps, "frames": n}, solver_faces_camera)
+    video = Video(path)
+    fps = video.fps
+    wanted = list(range(0, video.n, READ_EVERY))
+    log(f"reading {path.name}: {len(wanted)} frames for colors, the scramble and the solved cube")
+    records, _ = cached_frames(path, out_dir / "frames.pkl", wanted, workers=workers, progress=log)
+    colors = choose_colors(records, video.size)
+    scramble = find_scramble(build_segments(records, colors))
+    setup = measure(video, records, colors, since=scramble.t0 if scramble else 0.0)
+    first = first_view(setup, scramble.state, scramble.t0, scramble.t1, fps) if scramble else None
+    solved = solved_view(video, setup)
+    if first is None and solved is None:
+        raise RuntimeError("found neither the scramble nor the solved cube: show all six faces before "
+                           "the first turn, or hold the solved cube still at the end")
+
+    track = None
+    if first is not None:
+        log(f"scramble: {scramble.state}")
+        log(f"following the cube from {first / fps:.1f}s")
+        track = follow(video, setup, scramble.state, first, progress=log, beam=beam)
+    else:
+        log("the scramble could not be read, so it will be worked out from the solved cube")
+    if solved is not None and solved > (first or 0) and not (track and is_whole(track, fps)):
+        if track:
+            log("the cube was lost on the way to solved; following it back from the solved cube too")
+        back = follow(video, setup, SOLVED, solved, first or 0, progress=log, beam=beam)
+        track = _best_of(track, back, fps)
+    lost = lost_at(match_quality(track, fps), fps)
+    good = refine(video, setup, track[:lost], beam=2 * beam, progress=log)
+    track = drop_needless_turns(video, setup, good, progress=log) + (track[lost:] if lost else [])
+    save_track(track, out_dir / "track.pkl")
+    source = {"video": path.name, "fps": video.source_fps, "frames": video.source_frames}
+    sf = build_solve(track, fps, source, solver_faces_camera, video.stride)
     problems = sf.check() + check_continuity(sf)
     for p in problems:
         log("check: " + p)
@@ -141,3 +185,24 @@ def reconstruct(video: str | Path, out_dir: str | Path, workers: int = 4, beam: 
         log("check: every move leads to the next")
     log(f"{sf.turn_count()} turns, {len(sf.moves) - sf.turn_count()} rotations. {sf.notes.split('. ')[-1]}")
     return sf
+
+
+def save_track(track: list[Hyp], path: Path) -> None:
+    """The cube in every frame, for looking into a solve that went wrong."""
+    with open(path, "wb") as fh:
+        pickle.dump([{k: getattr(h, k) for k in TRACK_FIELDS} for h in track], fh)
+
+
+def _best_of(forward: list[Hyp] | None, back: list[Hyp], fps: float) -> list[Hyp]:
+    if forward:
+        joined = join(forward, back, fps)
+        if joined:
+            return joined
+    quality = match_quality(back, fps)
+    if lost_at(quality, fps) is None and (not forward or (back[0].state == forward[0].state).all()):
+        return back if forward else from_inspection(back, fps)
+    if forward:
+        return forward  # as far as it goes
+    lost = lost_at(quality[::-1], fps)
+    raise RuntimeError(f"following the cube back from solved, it was lost at {back[-1 - lost].frame / fps:.1f}s, "
+                       "and the scramble could not be read. Show all six faces before the first turn")

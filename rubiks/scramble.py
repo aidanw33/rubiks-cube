@@ -74,20 +74,19 @@ def reconstruct_start(segments, t_end: float, scheme: dict[str, str] | None = No
             agree = sum(neighbour_across(face_of[c], r, side) == face_of[cb] for side, cb in adj[c])
             scores.append(agree)
         rot_scores[c] = scores
-    best = (None, -1)
-    for rots in product(range(4), repeat=len(colors)):
+    placed = {c: [(rotated_slots(face_of[c], r), chosen[c][0]) for r in range(4)] for c in colors}
+    options = sorted(((sum(rot_scores[c][r] for c, r in zip(colors, rots)), rots)
+                      for rots in product(range(4), repeat=len(colors))), key=lambda o: -o[0])
+    for score, rots in options:
         state = ["?"] * 54
         for c, r in zip(colors, rots):
-            slots = rotated_slots(face_of[c], r)
-            for cell, slot in enumerate(slots):
-                state[slot] = chosen[c][0][cell]
+            slots, reading = placed[c][r]
+            for slot, color in zip(slots, reading):
+                state[slot] = color
         s = "".join(state)
-        score = sum(rot_scores[c][r] for c, r in zip(colors, rots))
-        if score <= best[1]:
-            continue
         if is_solvable(s):
-            best = (s, score)
-    return best
+            return s, score
+    return None, -1
 
 
 __all__ = ["reconstruct_start", "consensus_faces", "FACES"]
