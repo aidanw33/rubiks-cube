@@ -95,9 +95,10 @@ def _could_show(state: str, faces, misread: int = 2) -> bool:
     return wrong <= misread
 
 
-def looks_like(state: str, setup, pixels, image, R, t) -> bool:
+def looks_like(state: str, setup, pixels, image, R, t, second: int = 3) -> bool:
     """Is every sticker of the state in the picture, on at least two faces?
-    Looks at the pixels where the stickers would be; covered ones don't count."""
+    Looks at the pixels where the stickers would be; covered ones don't count.
+    ``second``: stickers to be seen on the second face."""
     L = pixels.evidence(shrink(image))
     colors = np.array([COLORS.index(c) for c in state])
     fitted = fit_many(L, [colors], [R], [t], [-1], [0.0], [0.0], [0], setup.f, setup.ref_area, n=160, iters=10)
@@ -109,7 +110,7 @@ def looks_like(state: str, setup, pixels, image, R, t) -> bool:
     clear = seen & (each.max(axis=0) > 1.0)
     right = clear & (each.argmax(axis=0) == colors)
     per_face = right.reshape(6, 9).sum(axis=1)
-    return bool((clear == right).all() and np.sort(per_face)[-2] >= 3 and per_face.max() >= 6)
+    return bool((clear == right).all() and np.sort(per_face)[-2] >= second and per_face.max() >= 6)
 
 
 def solved_view(video, setup, needed: int = 2, tries: int = 60) -> int | None:
@@ -123,11 +124,13 @@ def solved_view(video, setup, needed: int = 2, tries: int = 60) -> int | None:
     if last is not None:
         return last
     # No luck with the faces that could be read, so look for the whole cube.
+    # Nothing else speaks for it here, and with two layers done a cube looks
+    # solved from many sides, so two faces have to be in nearly full view.
     state = np.array([COLORS.index(c) for c in done])
     shown = []
     for f, image in video.read(range(0, video.n, SEARCH_EVERY)):
         evidence, R, t = find_cube(pixels.evidence(shrink(image)), state, setup.f, setup.ref_area)
-        if evidence > FOUND and looks_like(done, setup, pixels, image, R, t):
+        if evidence > FOUND and looks_like(done, setup, pixels, image, R, t, second=7):
             shown.append(f)
             setup.poses[f] = (R, t)
     return _last_confirmed(shown, needed, 1.5 * video.fps)
