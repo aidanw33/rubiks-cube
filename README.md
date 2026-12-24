@@ -25,7 +25,8 @@ What the video needs:
 - **All six faces shown before the first turn** (inspection), **or the
   solved cube held still for a second at the end**. Both is best: if the
   tracker loses the cube on the way from the scramble, it also follows it back
-  from the solved cube and joins the two where they agree.
+  from the solved cube and joins the two where they agree. If the inspection
+  can't be read, the scramble is worked out from the solved cube alone.
 - No trimming needed. It finds the inspection itself, so the video may show the
   cube being scrambled first, and it stops once the cube is solved.
 - Any ordinary phone setting: 30 or 60 fps, 720p to 4K, either way up.
@@ -45,7 +46,13 @@ next frame it draws where every sticker would be under each explanation and
 scores that against the pixels (`rubiks/fit.py`, `rubiks/follow.py`). A state
 can only change by a legal layer turn, so every move follows from the one
 before it. Turning the whole cube is seen directly as a change in how it is
-held, and is written as an x, y or z move (`rubiks/handheld.py`).
+held, and is written as an x, y or z move (`rubiks/handheld.py`). Middle
+layers (M, E, S) are followed the same way.
+
+Twice a second the tracker also looks back over the last five seconds and asks
+whether turns it missed, under a hand for instance, explain the pictures
+better than what it has. If so, it carries on from there
+(`rubiks/lookback.py`).
 
 Stretches where the picture backs the track only weakly are followed a second
 time with the colors learned from the whole video, and corrected if that fits
@@ -73,6 +80,8 @@ faster than a hand could make it.
 | `rubiks/camera.py` | Camera focal length, cube size and first pose from clear faces |
 | `rubiks/fit.py` | Scores a 3D cube against a frame's pixels and refines its pose |
 | `rubiks/follow.py` | Follows the cube through every frame: pose, turning layer and state |
+| `rubiks/lookback.py` | Finds missed turns once later frames show their result |
+| `rubiks/find.py` | Finds a known cube in a frame without any face reading |
 | `rubiks/refine.py` | Follows the hard stretches a second time with everything learned from the video |
 | `rubiks/handheld.py` | Turns the track into moves as held, with x/y/z rotations |
 | `rubiks/continuity.py` | Checks that the moves are continuous and physically possible |
