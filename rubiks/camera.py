@@ -21,6 +21,7 @@ from .vision.colors import ColorModel, calibrate
 
 _CENTERS = (POSITIONS + 0.5 * NORMALS).astype(float)
 _FACE_OF = {c: f for f, c in SOLVED_COLORS.items()}
+SHADED = 0.75  # of the brightness of the other face
 _BOX = np.array(list(product((-1.6, 1.6), repeat=3)))
 
 
@@ -159,14 +160,23 @@ def measure(video: Video, records, colors, since: float = 0.0) -> Setup:
         _, g, (_, R, t) = by_frame[fr]
         small = cv2.resize(im, None, fx=IMAGE_SCALE, fy=IMAGE_SCALE, interpolation=cv2.INTER_AREA)
         sh, sw = small.shape[:2]
+        read = []  # per face: (color, pixels) of its stickers
         for cols, known, cen, a, b in g:
+            face = []
             for i in range(9):
                 if known[i] and cols[i] in COLORS:
                     u, v = rng.uniform(-0.38, 0.38, (2, 40))
                     p = cen + (i % 3 - 1 + u)[:, None] * a + (i // 3 - 1 + v)[:, None] * b
                     q = (p * IMAGE_SCALE).astype(int)
-                    samples[COLORS.index(cols[i])].append(
-                        small[q[:, 1].clip(0, sh - 1), q[:, 0].clip(0, sw - 1)])
+                    face.append((COLORS.index(cols[i]), small[q[:, 1].clip(0, sh - 1), q[:, 0].clip(0, sw - 1)]))
+            read.append(face)
+        # In the shade orange is easily read as red and white as anything, so a
+        # face much darker than the other teaches nothing.
+        light = [np.mean([px.max(axis=1).mean() for _, px in face]) if face else 0.0 for face in read]
+        for face, bright in zip(read, light):
+            if bright >= SHADED * max(light):
+                for c, px in face:
+                    samples[c].append(px)
         V = _BOX @ R.T + t
         v = (V[:, :2] / V[:, 2:] * f + [w / 2, h / 2]) * IMAGE_SCALE
         mask = np.zeros((sh, sw), np.uint8)

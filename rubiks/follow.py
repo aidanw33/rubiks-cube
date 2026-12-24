@@ -20,13 +20,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from .cube import FACES, _NORMAL, _rotation_matrix, move_permutation
-from .fit import COLORS, IN_LAYER, MIDDLES, fit_many, score_many, shrink
+from .fit import AXES, COLORS, IN_LAYER, MIDDLES, fit_many, rotvec, score_many, shrink
+from .lookback import _PRICES, _NAMES, effect, other_turns, shares
 from .video import Video
 
 QUARTER = np.pi / 2
 START_TURN = 4.0  # evidence a turn must earn before it is believed
 MIDDLE = 3.0  # more than that for a turn of a middle layer, which is rarer
 HIDDEN = 13.0  # a whole turn nobody saw
+SHOWS = 2.0  # evidence its result must add: until then there is no telling, and no need to guess
+STIRS = 1.0  # and what a turn must add in the frame it begins
 SPUN = {1: 8.0, 2: 40.0}  # more if it was the cube that went around, by quarter turns, within one frame
 JUMP = 6.0  # a layer moving more than JUMP_ANGLE between two frames
 JUMP_ANGLE = 1.0
@@ -38,6 +41,7 @@ REFIT_SLACK = 25.0
 REFIT_MOST = 160
 SNAP = 3.0  # a layer going from mid-turn to aligned between two frames
 PER_STATE = 4  # explanations kept with the same cube, so others get a place too
+STARTS_MOST = 120  # turns begun that are fitted with full care, after a quick look at them all
 LEADERS = 25  # explanations fitted with full care
 LEARN_EVERY = 300  # frames between updates of the color model
 LEARN_FIRST = (60, 100, 150, 220)  # sooner at the start, when it knows least
@@ -48,6 +52,8 @@ LOST = 10.0  # evidence below this for LOST_FOR frames: the cube is not where it
 LOST_FOR = 4
 FIND_WITHIN = 45  # frames after such a stretch in which the cube may be picked up again
 FOUND = 12.0  # evidence it takes to believe it was picked up again unturned
+LOOK_BACK = 15  # frames between looks back for turns that explain the past better
+LOOK_BACK_OVER = 150  # frames looked back over
 SETTLE = 0.35  # a layer this close to aligned may count as at rest
 _PERM = {(k, s): move_permutation(FACES[k] + ("" if s > 0 else "'")) for k in range(6) for s in (1, -1)}
 # Every completed turn: its quarter turns, its facelet permutation, and the
@@ -109,6 +115,12 @@ def _small_power(R, p):
     import cv2
 
     return cv2.Rodrigues(cv2.Rodrigues(R)[0] * p)[0]
+
+
+def _rotation_matrix_by(axis, angle):
+    out = np.eye(3)
+    rotvec(*(angle * np.asarray(axis, float)), out)
+    return out
 
 
 @dataclass
@@ -195,8 +207,12 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
     starts = [_Try(c.parent, R, t, k, 0.0, 1.2, START_TURN + MIDDLE * (k >= 6), held) for c, R, t in poses
               if not c.quarters and c.cost < best + STARTS_WITHIN
               for k in range(len(IN_LAYER)) if c.parent.layer != k for held in (0, 1)]
+    if len(starts) > STARTS_MOST:
+        starts = _promising(starts, L, f, ref_area)
     if starts:
-        allc += run(starts, 128, 8)
+        still = {id(c.parent): c.cost for c in base_list if not c.quarters}
+        allc += [s for s in run(starts, 128, 8)
+                 if s.cost - START_TURN - MIDDLE * (s.layer >= 6) < still[id(s.parent)] - STIRS]
     if base_list:
         # ... either with the cube staying where it is or with the layer held
         # and the rest of the cube turned.
@@ -210,7 +226,7 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
         again = []
         for (c, q, st, R, t, price), ev in zip(cand, e):
             cost = c.cost + c.evidence - ev + price
-            if cost < best + prune:
+            if cost < best + prune and ev > c.evidence + SHOWS:
                 allc.append(Hyp(st, R, t, -1, 0.0, cost, ev, None, None, frame, c.parent, c.quarters + q, True))
             if id(c) in shaken and cost < best + prune + REFIT_SLACK:
                 again.append((cost, len(again), c, q, st, R, t, price))
@@ -223,6 +239,8 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
                                         seed=frame * 1000 + 500)
             for j, (_, _, c, q, st, _, _, price) in enumerate(again):
                 cost = c.parent.cost - v[j] + price + (SNAP if c.quarters else 0.0)
+                if cost - price > c.cost - SHOWS:
+                    continue
                 allc.append(Hyp(st, Rn[j], tn[j], -1, 0.0, cost, ev[j], None, None, frame, c.parent,
                                 c.quarters + q, True))
     # One entry per state, turn in progress and way of holding the cube.
@@ -246,6 +264,22 @@ def step(hyps: list[Hyp], L, frame: int, f: float, ref_area: float, beam: int = 
             c.vt = c.t - c.parent.t
         out.append(c)
     return out
+
+
+_LOOKS = np.array([-1.0, -0.6, -0.25, 0.25, 0.6, 1.0])  # angles of a turn just begun
+_TURNS = np.array([[_rotation_matrix_by(AXES[k], a) for a in _LOOKS] for k in range(len(AXES))])
+
+
+def _promising(starts: list[_Try], L, f: float, ref_area: float) -> list[_Try]:
+    """The starts of turns that look best at a few angles, before any fitting."""
+    m = len(_LOOKS)
+    states = np.repeat([j.state for j in starts], m, axis=0)
+    layers = np.repeat([j.layer for j in starts], m)
+    R = np.stack([j.R @ T if j.held else j.R for j in starts for T in _TURNS[j.layer]])
+    t = np.repeat([j.t for j in starts], m, axis=0)
+    e = score_many(L, states, R, t, layers, np.tile(_LOOKS, len(starts)), f, ref_area).reshape(-1, m).max(axis=1)
+    cost = np.array([j.parent.cost + j.extra for j in starts]) - e
+    return [starts[i] for i in np.argsort(cost, kind="stable")[:STARTS_MOST]]
 
 
 def follow(video: Video, setup, state, first: int, last: int | None = None, progress=None, beam: int = 90,
@@ -272,11 +306,15 @@ def follow(video: Video, setup, state, first: int, last: int | None = None, prog
         images = ((i, shrink(im)) for i, im in video.read(range(first, video.n if last is None else last + 1)))
     solved_for = 0
     lost = _Lost()
+    past = _Past(setup.f, setup.ref_area)
     for count, (frame, small) in enumerate(images, 1):
         if frame in setup.poses:
             hyps = hyps + lost.found(hyps, setup.poses[frame], frame - way, way)
         hyps = step(hyps, pixels.evidence(small), frame, setup.f, setup.ref_area, beam=beam, prune=prune)
         lost.saw(hyps)
+        past.saw(frame, small)
+        if count % LOOK_BACK == 0:
+            hyps = past.reconsider(hyps, pixels)
         if learn and count % LEARN_STEP == 0:
             recent[frame] = small
         if learn and (count % LEARN_EVERY == 0 or count in LEARN_FIRST):
@@ -295,6 +333,78 @@ def follow(video: Video, setup, state, first: int, last: int | None = None, prog
             return []
     track = path(hyps[0])[1:]
     return in_reverse(track) if back else track
+
+
+class _Past:
+    """The last few seconds, for finding turns the tracker missed or got wrong
+    once later frames tell (see :mod:`rubiks.lookback`)."""
+
+    def __init__(self, f: float, ref_area: float):
+        self.f, self.ref_area = f, ref_area
+        self.images: dict[int, np.ndarray] = {}
+        self.shares: dict[int, tuple[Hyp, np.ndarray]] = {}  # by frame, for the best explanation
+
+    def saw(self, frame: int, small: np.ndarray) -> None:
+        self.images[frame] = small
+        while len(self.images) > LOOK_BACK_OVER:
+            old = next(iter(self.images))
+            del self.images[old]
+            self.shares.pop(old, None)
+
+    def reconsider(self, hyps: list[Hyp], pixels) -> list[Hyp]:
+        """``hyps``, with any explanation added that beats the best of them."""
+        track = [h for h in path(hyps[0]) if h.frame in self.images]
+        if len(track) < 2:
+            return hyps
+        for h in track:
+            if self.shares.get(h.frame, (None,))[0] is not h:
+                self.shares[h.frame] = h, shares(pixels.evidence(self.images[h.frame]), h, self.f, self.ref_area)
+        evidence = [self.shares[h.frame][1] for h in track]
+        own = sum(h.price - e[np.arange(54), h.state].sum() for h, e in zip(track[1:], evidence[1:]))
+        better = [_with_turns(track, evidence, turns) for cost, turns in other_turns(track, evidence)
+                  if turns and cost < own]
+        return sorted(hyps + better, key=lambda h: h.cost)
+
+
+def _with_turns(track: list[Hyp], evidence: list[np.ndarray], turns: list[tuple[int, str]]) -> Hyp:
+    """The end of ``track`` once ``turns`` (from lookback.other_turns) are put in."""
+    put = dict(turns)
+    prices = {name: price for (name, _), price in zip(_NAMES, _PRICES)}
+    first = min(put)
+    h, seen = track[first - 1], np.asarray(track[first - 1].state)  # seen: colors by place in the picture
+    T = np.eye(3)  # from the track's idea of where the centers are to the right one
+    for i in range(first, len(track)):
+        old = track[i]
+        for q in old.quarters:
+            seen = seen[_PERM[q]]
+        quarters, price = _seen_from(T, old.quarters), old.price
+        if i in put:
+            seen = seen[move_permutation(put[i])]
+            more, centers = effect(put[i])
+            quarters += _seen_from(T, more)
+            T = T @ centers.T
+            price += prices[put[i]]
+        layer, theta = old.layer, old.theta
+        if layer >= 0:
+            layer, way = _layer_along(T @ AXES[layer], layer >= len(FACES))
+            theta *= way
+        e = float(evidence[i][np.arange(54), seen].sum())
+        h = Hyp(_turned(h.state, quarters), old.R @ T.T, old.t, layer, theta, h.cost + price - e, e,
+                old.vR, old.vt, old.frame, h, quarters, i in put or old.hidden, price)
+    return h
+
+
+def _layer_along(axis: np.ndarray, middle: bool) -> tuple[int, int]:
+    """(row of fit.IN_LAYER, +1 or -1 if it turns the other way around)"""
+    along = AXES @ axis
+    if not middle:
+        return int(np.argmax(along[:len(FACES)])), 1
+    k = len(FACES) + int(np.argmax(np.abs(along[len(FACES):])))
+    return k, 1 if along[k] > 0 else -1
+
+
+def _seen_from(T: np.ndarray, quarters: tuple) -> tuple:
+    return tuple((_layer_along(T @ AXES[k], False)[0], s) for k, s in quarters)
 
 
 class _Lost:
