@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import pickle
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -217,7 +218,10 @@ def from_first_sight(track: list[Hyp], fps: float) -> list[Hyp] | None:
         first_turn = next((i for i, h in enumerate(seen) if i and h.quarters), len(seen))
         if seen[0].frame - track[clear[0]].frame > CALM * fps:
             return None
-    return seen if first_turn >= CALM * fps else None
+    if first_turn < CALM * fps:
+        return None
+    # What turned on the way into the first frame is before the start.
+    return [replace(seen[0], quarters=(), hidden=False), *seen[1:]]
 
 
 def _best_of(forward: list[Hyp] | None, back: list[Hyp], fps: float) -> list[Hyp]:

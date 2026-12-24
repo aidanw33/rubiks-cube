@@ -10,7 +10,7 @@ from rubiks.fit import COLORS
 from rubiks.follow import Hyp, in_reverse
 from rubiks.handheld import turns
 from rubiks.observe import FaceObs, Segment
-from rubiks.reconstruct import from_inspection, join
+from rubiks.reconstruct import from_first_sight, from_inspection, join
 from rubiks.track import neighbour_across, rotated_slots
 from rubiks.video import Video
 
@@ -217,3 +217,16 @@ def test_colors_are_learned_from_the_cube_not_the_room():
     model = choose_colors(records, (1280, 720))
     read = ["".join(model.classify(px)[0].ravel()) for px, _ in truth]
     assert np.mean([a == b for r, (_, w) in zip(read, truth) for a, b in zip(r, w)]) > 0.98
+
+
+def test_the_solve_starts_where_the_cube_comes_into_view():
+    """Not with the turn that settled the picture on the way in."""
+    state = np.zeros(54, int)
+    def frames(a, b, evidence):
+        return [Hyp(state, np.eye(3), np.zeros(3), evidence=evidence, frame=f) for f in range(a, b)]
+    away, there = frames(0, 90, -3.0), frames(90, 400, 30.0)
+    first = next(i for i, h in enumerate(from_first_sight(away + there, 30.0)) if h.frame >= 90)
+    there[first].quarters = ((2, 1),)
+    seen = from_first_sight(away + there, 30.0)
+    assert 85 <= seen[0].frame <= 95
+    assert seen[0].quarters == () and not turns(seen)
