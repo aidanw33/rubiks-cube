@@ -335,16 +335,36 @@ def _in_other_light(hist: np.ndarray) -> np.ndarray:
     return out
 
 
-def _pixel_model(colors: np.ndarray, background: np.ndarray, covered: float = 0.25) -> PixelModel:
-    """colors (6, 32768) and background (32768,): histograms that sum to 1."""
+COVERED = 0.3  # share of sticker pixels with something in front of them
+HAND_COVERS = 0.7  # share of those that are a hand
+HAND_BESIDE = 0.4  # share of hand among the pixels around the cube
+
+
+def _skin(hist: np.ndarray) -> np.ndarray:
+    """The part of a histogram with the color of skin, of any shade (its hue varies little)."""
+    at = np.arange(32768)
+    bgr = (np.stack([at >> 10, (at >> 5) & 31, at & 31], axis=1) * 8 + 4).astype(np.uint8)
+    _, cr, cb = cv2.cvtColor(bgr[None], cv2.COLOR_BGR2YCrCb)[0].T
+    return hist * ((cr >= 145) & (cr <= 175) & (cb >= 80) & (cb <= 127))
+
+
+def _pixel_model(colors: np.ndarray, background: np.ndarray) -> PixelModel:
+    """colors (6, 32768) and background (32768,): histograms that sum to 1.
+
+    Hands are told apart from the rest of the background: they hold the cube,
+    so one where a sticker should be says less against the sticker than a
+    shirt or a wall there."""
     def density(h, sigma):
         h = 0.7 * _smooth(h, sigma) + 0.3 * _smooth(h, 3 * sigma)
         return (h + 1e-15) / (h.sum() + 32768e-15)
 
     flat = 1.0 / 32768
     Pc = np.stack([0.98 * density(h, 1.0) + 0.02 * flat for h in map(_in_other_light, colors)])
-    Pb = 0.95 * density(background, 0.8) + 0.05 * flat
+    rest = 0.95 * density(background, 0.8) + 0.05 * flat
+    skin = _skin(background)
+    hand = 0.95 * density(skin, 0.8) + 0.05 * flat if skin.sum() > 0.01 else rest
     avg = Pc.mean(axis=0)
-    ref = 0.9 * Pb + 0.1 * avg
-    table = np.log(((1 - covered) * Pc + covered * (0.05 * avg + 0.95 * Pb)) / ref)
+    ref = 0.9 * (HAND_BESIDE * hand + (1 - HAND_BESIDE) * rest) + 0.1 * avg
+    cover = 0.05 * avg + 0.95 * (HAND_COVERS * hand + (1 - HAND_COVERS) * rest)
+    table = np.log(((1 - COVERED) * Pc + COVERED * cover) / ref)
     return PixelModel(np.clip(table, -2.5, 3.0).T)
